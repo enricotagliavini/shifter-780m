@@ -11,6 +11,7 @@ Reference guide for `serve.py` (OpenAI-compatible HTTP server) and `build/engine
 | Model checkpoint | Default `--name` | Drafter defaults | Companion files auto-detected next to `--model` |
 |---|---|---|---|
 | **Qwen4-35B-A3B (`EXL3`)** ([`turboderp/Qwen4-35B-A3B-exl3`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3)) | directory basename *(e.g. `qwen4-exl3-4.17bpw`)* | `--spec-k 3 --mtp-vocab 65536` | `tokenizer.json` + `chat_template.jinja` inside dir; engram & `mmproj-F16.gguf` in dir or `../qwen4/` |
+| **Qwen4-35B-A3B (llama.cpp GGUF)** ([`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), see [`docs/gguf.md`](docs/gguf.md)) | `qwen4-35b-a3b-shi4` | `--spec-k 3 --mtp-vocab 65536` | second shard as `--engram`; `mmproj-F16.gguf` (`--mmproj`) |
 | **Qwen4-35B-A3B (`SHI4`)** ([`chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF)) | `qwen4-35b-a3b-shi4` | `--spec-k 3 --mtp-vocab 65536` | `Qwen4-35B-A3B-engram-Q8_0.gguf_file` (`--engram`), `mmproj-F16.gguf` (`--mmproj`, disable with `--mmproj none`) |
 | **Inkling-2-Mini** ([`chrisjaustin/Inkling-2-Mini-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Inkling-2-Mini-SHI4-GGUF)) | `inkling-2-mini` | `--spec-k 7 --mtp-vocab 0` (when `--draft` is passed) | Pass `--draft models/inkling2/Inkling-2-Mini-DSpark.gguf` |
 | **Qwen3.6-35B-A3B** ([`hif1000/Qwen3.6-35B-A3B-SQ4-GGUF`](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF)) | `qwen3.6-35b-a3b-sq4` | `--spec-k 3 --mtp-vocab 65536` | — |
@@ -20,6 +21,7 @@ Key `serve.py` flags:
 - `--model PATH`, `--engram PATH`, `--mmproj PATH|none`, `--draft PATH`
 - `--host 127.0.0.1`, `--port 8000`, `--name MODEL_ID`
 - `--capacity 204800` (sparse virtual KV context limit reported as `max_model_len` in `/v1/models`)
+- `--device INDEX|NAME` (select a Vulkan device by zero-based index or case-insensitive name substring; default: automatic integrated/discrete GPU selection)
 - `--image-max-tokens 4096` (max visual tokens per image before `smart_resize` downscaling)
 - `--cache-dir ~/.cache/shifter-780m` (set empty `""` to disable disk prefix cache persistence)
 - `--spec-k N`, `--mtp-vocab V` (`--spec-k 0` disables speculative decoding)
@@ -35,8 +37,15 @@ Key `serve.py` flags:
 - `--no-thinking` (default thinking off when requests omit `enable_thinking` / `reasoning_effort`)
 - `--reasoning-budget N` (Qwen4 reasoning token budget, default `-1` for unlimited)
 - `--no-preserve-thinking` (strip `<think>` blocks from earlier assistant turns instead of keeping them for KV prefix cache reuse)
+- `--no-tool-grammar` (do not constrain tool calls to the chat template's form; see [Tool calls](#tool-calls))
 - `--preempt` (a newer chat request stops the one in flight instead of queueing behind it; for a single interactive user whose client does not close abandoned streams)
 - `--preempt-chunk N` (tokens per feed call while `--preempt` is on, default 4096. Trade-off: cancel wait ≈ N ÷ prefill speed (4096 ≈ 7 s at ~650 tok/s), while each extra feed call costs ~5–10% prefill throughput on iGPUs; prefer a larger N like 8192 when long prefills are much more common than cancels)
+- `--session-slots N`, `--session-max-tokens N` (park up to N conversations on the GPU so clients alternating between chats do not prefill them again)
+- `--slots` / `--no-slots` (serve the llama.cpp-compatible `GET /slots` monitoring endpoint; default on), `--slot-save-path DIR` (directory for `POST /slots` save/restore state files; empty by default, which disables the slot actions)
+- `--kv-budget N` (context positions whose KV may be held at once: the live conversation plus parked conversations and pinned prefixes; parked ones are dropped oldest first to stay within it; default `0` = `--capacity`). The KV lives in pinned GTT memory, so running out of RAM kills the engine instead of swapping: before the KV grows the server also checks `MemAvailable` and drops parked conversations, then pinned prefixes, and after a shorter conversation it gives unused KV pages back (`trim_kv`). Useful on 24 GB machines.
+- `--temperature`, `--top-p`, `--top-k` (defaults for requests that omit them: `0.6`, `0.95`, `20`), `--max-tokens N` (reply limit for requests without `max_tokens`, like llama-server `-n`; default `0` = to the end of the context)
+- `--mtp-file PATH` (standalone MTP safetensors that replaces the checkpoint's MTP module)
+- `/chat/completions`, `/completions` and `/models` are also served without the `/v1` prefix, for clients that call the base URL the way llama-server allows.
 
 Only one request runs at a time; ephemeral background utility prompts (such as title generation) run without clobbering the live KV cache. If a client disconnects mid-stream, the engine rewinds to the end of the prompt, so the abandoned partial answer never poisons the prefix cache; an edited resend of the last message reuses a checkpoint taken just before it. With `--preempt`, a newer chat request also **preempts** the one in flight: the stale generation stops within one decode round (or one 4096-token prefill chunk), the engine rewinds to the longest consistent snapshot, and the stopped request gets a `request_superseded` error (HTTP 409, or an SSE error event once streaming). Use it for a single interactive user whose client does not close abandoned streams; leave it off when several clients share the server, since without it requests queue as before.
 
@@ -50,6 +59,7 @@ Only one request runs at a time; ephemeral background utility prompts (such as t
 - **Multi-turn thinking preservation:** `preserve_thinking` (top-level or in `chat_template_kwargs`, defaults to `true`; disable globally with `--no-preserve-thinking`).
 - **Sampling parameters** (supported on `/v1/chat/completions` and `/v1/completions`, lossless with speculative decoding):
   - `temperature` (default `0.6`, `<= 0` for greedy), `top_p` (default `0.95`), `top_k` (default `20`), `min_p` (default `0.0`), `presence_penalty` (default `0.0`), `repetition_penalty` (default `1.0`, applied over generated tokens), and `seed`.
+- **Reply length:** `max_completion_tokens` or `max_tokens`; without either the reply may run to the end of the context (`--capacity`), as with the OpenAI API and llama-server, so long reasoning is not cut short.
 
 Recommended Qwen3.6-35B-A3B presets from Hugging Face:
 
@@ -68,6 +78,51 @@ Finite budgets only support the first Qwen4 prompt-opened block and the canonica
 Speculative decoding stays on under a budget when stops do not disable it. While the thinking block is open, each speculative round is capped at the remaining budget minus one token, because a round can leave one sampled token pending and a token can't be forced while one is; the last budget token is decoded plain (`next`) and the close is then forced. Once the close token is committed, rounds are uncapped for the answer. The close consumes a completion token, so leave enough `max_completion_tokens` for the close and an answer. EOS, a user stop, or capacity can end generation first, and an answer is not guaranteed.
 
 `serve.py` checks a `caps` handshake with the engine at startup, so rebuild `build/engine` with `make -j$(nproc)` after pulling; a stale binary makes the server refuse to start.
+
+## Tool calls
+
+Tool calls are written in the chat template's Qwen XML form and parsed back into OpenAI `tool_calls`:
+
+```text
+<tool_call>
+<function=read_file>
+<parameter=path>
+src/serve.cpp
+</parameter>
+</function>
+</tool_call>
+```
+
+A call the parser cannot read reaches the client as plain text and an agent loop usually stops there. Qwen4-35B-A3B
+does write such calls now and then, nearly always right after `<tool_call>` (`<tool_call>read_file>`,
+`<tool_call>read_file path="...">`). So when a request has `tools` and the template writes this form, the engine
+**constrains every tool call**, as llama.cpp's lazy grammars do. Outside a call and inside a thinking block decoding
+is untouched. Once `<tool_call>` is sampled, only the canonical form is allowed:
+
+- the function name is one of the request's `tools`;
+- parameter names come from that tool's schema `properties`, each at most once (any name when the schema has no
+  `properties` or sets `additionalProperties: true`; none with `additionalProperties: false` and no `properties`);
+- `</function>` comes only after every `required` parameter (`required` counts only with declared `properties`);
+- values are free text up to `</parameter>`;
+- no special token, so neither a stop token nor a second `<tool_call>` cuts a call short.
+
+The mask applies to drafted and verified tokens too, so speculative decoding stays lossless with respect to the
+constrained distribution. `tool_choice: "none"` turns it off for a request, `--no-tool-grammar` for the server.
+
+Measured on Qwen4-35B-A3B EXL3 4.17bpw and a Radeon 780M (only this model has been tested; the same template form
+on another model gets the grammar too):
+
+- 100 streamed agent turns of ~8K tokens at temperature 0.6: calls the parser could not read went from 3/100 to
+  0/100 (4/100 to 0/100 in an earlier run); the median turn took 12.3 s with and without the grammar.
+- Where the model writes valid calls anyway nothing changes: with a fixed `seed`, replies in four tool scenarios
+  (thinking on, two calls in one reply, a tool without parameters, an integer argument; 5 seeds each) were
+  byte-identical with and without the grammar. Prefill (~780 tok/s at 4K and 8K) and decode (~33 tok/s) speeds
+  without `tools` are the same.
+
+The engine matches calls on token bytes: `serve.py` sends the tokenizer's byte-level BPE table once per worker
+(`caps.tool_grammar`). Tokenizers of another kind, templates with another call form, tools with names the form cannot
+carry, a table the worker refuses, or an older engine binary fall back to unconstrained decoding. `make test-grammar`
+runs the grammar's and the masked sampler's unit tests on the CPU.
 
 ---
 
@@ -135,6 +190,110 @@ Client notes:
 
 ---
 
+## Timings and metrics
+
+Read `timings` from the chat or text completion object, or from the final chat
+SSE chunk. Prompt speed counts the newly evaluated tokens (`prompt_n`). Cached
+tokens are reported separately in `cache_n`. Decode speed counts
+`max(predicted_n - 1, 0)` steps because the first token uses prefill logits.
+
+When the worker proposes tokens, `draft_n` counts proposals, `draft_n_accepted`
+counts accepted proposals and `draft_rounds` counts calls that proposed at least
+one token. A rejected proposal still counts. A target-only fallback adds no round.
+
+`GET /metrics` returns Prometheus text format 0.0.4. Metrics are shared by all
+clients of this server process and reset when it restarts. They contain no
+prompts, generated text or per-request labels.
+
+- `shifter_requests_total` and `shifter_in_flight` count POSTs received and currently
+  active, including time queued. Errors (including preemptions) and detected
+  disconnects are tracked in `shifter_errors_total` and `shifter_disconnects_total`.
+- Completed generations on chat, text and Responses endpoints add to
+  `shifter_<field>_total` for `cache_n`, `prompt_n`, `prompt_ms`, `predicted_n`,
+  `predicted_ms` and the three draft fields. This work counts even if the final
+  write fails. The Responses API keeps its existing response format.
+- `shifter_prompt_per_second` and `shifter_predicted_per_second` show the latest
+  generation's rates. For accepted tokens per round, divide the increase in
+  `shifter_draft_n_accepted_total` by the increase in `shifter_draft_rounds_total`
+  over the same interval. Skip intervals with zero rounds or a process restart.
+
+## Responses API (OpenAI `/v1/responses`)
+
+`POST /v1/responses` (and the un-prefixed `POST /responses`) speaks the OpenAI **Responses API**. `serve.py` converts the request into the same chat-completions body handled by `/v1/chat/completions`, runs the shared generation pipeline, and formats the result as a Responses object or its SSE event stream.
+
+### Request
+
+- `input` (required): a string (→ a user message) or an array of **input items**.
+- `instructions`: a string → a leading `system` message.
+- `tools`: array of `{"type": "function", "function": {...}}`. Non-function tools are skipped; each function tool gets `"strict": true` added.
+- `max_output_tokens`: mapped to chat `max_tokens`.
+- `reasoning.effort`: mapped to `reasoning_effort`.
+- `text.format`: `json_schema` → `response_format` (`json_schema` with the schema's `type` removed), `json_object`/`text` → `response_format` as-is.
+- `extra_params`: merged into the chat body (e.g. `seed`, `min_p`).
+- `previous_response_id`: **not supported** — rejected with `400`.
+
+Input items:
+
+| Item | Fields | Becomes |
+|---|---|---|
+| `input_message` | `role` (`user`/`system`/`developer`), `content`: `[{"type": "input_text", "text": ...}, {"type": "input_image", "image_url": ...}]` | a `user`/`system`/`developer` message |
+| `message` | `role: "assistant"`, `type: "message"`, `content` (string, or an array of `{"type": "output_text"/"input_text", "text": ...}` / `{"type": "refusal", "refusal": ...}`) | an assistant message (merged into the preceding assistant turn when one is present) |
+| `function_call` | `type: "function_call"`, `name`, `arguments`, `call_id` | an assistant tool call |
+| `function_call_output` | `type: "function_call_output"`, `call_id`, `output` (`string`, or `input_text`/`input_image` parts) | a `tool`-role message |
+| `reasoning` | `type: "reasoning"`, `summary`, `content: [{"text": ...}]` | `reasoning_content` on the preceding assistant turn |
+
+`input_file` items are rejected.
+
+### Non-streaming response
+
+`200` with a `response` object:
+
+```json
+{
+  "id": "resp_0123456789abcdef0123456789abcdef",
+  "object": "response",
+  "status": "completed",
+  "created_at": 1733338000,
+  "completed_at": 1733338001,
+  "model": "qwen4-35b-a3b-shi4",
+  "incomplete_details": null,
+  "output": [
+    {"id": "rs_…", "type": "reasoning", "summary": [],
+     "content": [{"type": "reasoning_text", "text": "..."}], "encrypted_content": "", "status": "completed"},
+    {"id": "msg_…", "type": "message", "role": "assistant", "status": "completed",
+     "content": [{"type": "output_text", "annotations": [], "logprobs": [], "text": "..."}]}
+  ],
+  "usage": {"input_tokens": 42, "output_tokens": 17, "total_tokens": 59,
+            "input_tokens_details": {"cached_tokens": 0}}
+}
+```
+
+- Item ids: reasoning `rs_`, message `msg_`, function call `fc_`; a function call's `call_id` is `call_…`.
+- `status`: `completed`, or `incomplete` with `incomplete_details: {"reason": "max_output_tokens"}` when `max_output_tokens` cut the reply short.
+- `usage`: `input_tokens`, `output_tokens`, `total_tokens`, `input_tokens_details.cached_tokens`, and `output_tokens_details.reasoning_tokens` when reasoning was produced.
+
+### Streaming
+
+`"stream": true` emits an SSE stream of named events (`event: <type>` + `data: <json>`), one frame per event, with no `[DONE]` sentinel — the stream ends with a terminating zero-length chunk, like the chat stream:
+
+```
+event: response.created
+data: {"type": "response.created", "response": {"id": "resp_…", "object": "response", "status": "in_progress"}}
+
+event: response.output_item.added
+data: {"type": "response.output_item.added", "output_index": 0, "item": {…}}
+```
+
+Event order (skipped events omitted): `response.created` → `response.in_progress`; per reasoning block `response.output_item.added` → `response.reasoning_text.delta` ×N → `response.output_item.done`; per message `response.output_item.added` → `response.content_part.added` → `response.output_text.delta` ×N → `response.output_text.done` → `response.content_part.done` → `response.output_item.done`; per tool call `response.output_item.added` → `response.function_call_arguments.done` (unless the call is itself incomplete) → `response.output_item.done`. The terminal event is `response.completed` (or `response.incomplete` when truncated), carrying the full `output` and `usage`.
+
+### Behavior notes
+
+- **Shared pipeline:** thinking (`enable_thinking`/`reasoning_effort`), tool calls, image input, speculative decoding, and background compaction behave exactly as on `/v1/chat/completions`. (Responses streaming does not emit the chat `prefill` progress heartbeats.)
+- **Validation before streaming:** a missing `input`, an unrecognized input item, or a `previous_response_id` returns a clean JSON `400` before any stream bytes are written.
+- **Truncation:** `max_output_tokens` that ends generation first yields `status: incomplete` / `incomplete_details.reason: max_output_tokens`, matching the Responses contract.
+
+---
+
 ## Streaming errors and worker recovery
 
 - `POST /v1/chat/completions` with `"stream": true` commits the `200` chunked SSE response before prompt prefill. If the request fails after that point, the stream carries a single error event and a terminating zero-length chunk instead of a second HTTP status line:
@@ -149,6 +308,35 @@ Client notes:
 - If the engine worker exits, its pipes break, it writes output that is not a JSON reply, or it reports an error the server does not recognize as input validation, the server retires it, starts a replacement with the same argv, and fails the in-flight request without replaying it, since output may already have been streamed. Each retirement advances an internal worker generation and drops live KV bookkeeping and GPU pin slots. Disk prefix snapshots and the background-compaction idle gate survive, and later requests reload the disk snapshots. Background compaction candidates created by a retired worker are discarded without sending cleanup requests to the failed worker.
 - Worker error replies that reject a request before changing worker state (the capacity check, a generation op before any feed, an unknown op, or an unparseable request line) return `400` and keep the worker running. Any such rejection also drops the server's live KV bookkeeping, so the next request resets and refeeds instead of reusing a prefix the worker may no longer hold. Other worker errors retire the worker, because their state effects cannot be verified.
 - If a replacement worker fails to start, including when it replies with an error or an incomplete startup hello, that request fails with the original error and a later retirement retries the spawn. Worker startup has no timeout, and there is no inference timeout: a worker that hangs while loading or running a kernel blocks the request. Worker termination is bounded: the server sends SIGTERM, waits 5 s, then sends SIGKILL and waits 5 s more. A worker that survives the kill is logged to stderr and abandoned so recovery still proceeds.
+
+---
+
+## llama.cpp-compatible slot status and actions (`GET /slots`, `POST /slots/:id_slot`)
+
+`GET /slots` answers in llama.cpp's slot format, so llama.cpp-aware clients and load gates can poll shifter-780m like a llama-server. shifter runs a single sequence at a time, so the array always holds exactly one slot (id `0`); `--no-slots` turns the endpoint off (it then answers `501 not_supported_error`, like llama.cpp):
+
+```json
+[{"id": 0, "n_ctx": 204800, "speculative": true, "is_processing": false}]
+```
+
+- `is_processing` is live: it is true while any generation is in flight — the foreground-request counter that `/v1/chat/completions` and `/v1/responses` bracket around generation, or the live counters published by every generation path (raw `/v1/completions` and ephemeral runs included). `?fail_on_no_slot` closes the gate on the same condition.
+- The slot's token fields — `n_prompt_tokens`, `n_prompt_tokens_processed`, `n_prompt_tokens_cache`, `next_token[0].n_decoded` — are live while a request is in flight (every generation path, including raw `/v1/completions` and ephemeral runs), and describe the most recently *completed* request when idle. `n_prompt_tokens_cache` may be absent in the first moments of a prefill, before the engine reports the cache state.
+- The slot's task fields — `id_task`, `params`, `prompt`, `generated`, and the `next_token` extras `has_next_token`, `has_new_line`, `n_remain` — follow llama.cpp's `task`/`task_prev` shape: live while a request is in flight, describing the most recently completed request when idle. `id_task` is a per-run counter; `params` is the request's sampling parameters; `prompt` is the rendered prompt text and `generated` the generated answer, so **`/slots` exposes conversation content and must be treated as sensitive** (llama.cpp's detokenized prompt does the same). `has_next_token` is false when the run ended on the token limit or a full stop sequence; `n_remain` is `-1` when the request has no token limit.
+- The slot payload carries only llama.cpp fields: no `timings` extension (llama.cpp reports throughput via `/metrics`; shifter's response-level `timings` still rides along in response bodies).
+- `GET /slots?fail_on_no_slot=1` answers `503` while the slot is busy, so it can be used as a load gate.
+
+### Slot actions (`POST /slots/0?action=save|restore|erase`)
+
+With `--slot-save-path DIR` set, `POST /slots/0?action=...` mirrors llama.cpp's slot actions on the single slot: `save` and `restore` take a `{"filename": "..."}` body (validated with llama.cpp's `fs_validate_filename` rules: one filename component, no path separators), `erase` takes no body. Results match llama.cpp's shapes: `{id_slot, filename, n_saved, n_written, timings: {save_ms}}`, `{id_slot, filename, n_restored, n_read, timings: {restore_ms}}`, `{id_slot, n_erased}`. Errors use llama.cpp's `format_error_response` shape (`501` without `--slot-save-path`, `400` for invalid slot ID / action / filename, `400 "Unable to restore slot: ..."` for a bad save file).
+
+Deliberate deviations from llama.cpp, all documented here:
+
+- **A busy slot answers `503 unavailable_error`** instead of llama.cpp deferring the task until the slot is free (shifter has no task queue).
+- **The save file is shifter-internal**: the worker's KV snapshot (`<filename>`) plus a token-list sidecar (`<filename>.json`, validated by model fingerprint and KV layout). Saves and restores interoperate only between shifter servers of the same model — not with llama.cpp's state format.
+- **Saving an empty slot fails** (`500 "Unable to save slot: the slot holds no conversation"`): the worker refuses empty snapshots; llama.cpp would save an empty state.
+- **Only the end-of-conversation state is saved**: the KV+state at the last token plus the token list. The state-only split checkpoints are not preserved, so a restored conversation reuses its live prefix and rebuilds checkpoints on the next request.
+- **Restore replaces the live conversation** (and any paused background candidate is brought back first, then replaced); llama.cpp's restore likewise overwrites the slot.
+- **Vision models cannot save**: the worker refuses snapshots of multimodal-rope state (`500 "Unable to save slot: vision slot state cannot be saved"`). Supporting this would require engine changes.
 
 ---
 
@@ -327,12 +515,14 @@ build/engine --model models/inkling2/Inkling-2-Mini-SHI4.gguf --draft models/ink
 build/engine --model models/Qwen3.6-35B-A3B-SQ4.gguf --ids 760,6511,314,9338,369 --gen 32
 ```
 
-- Flags: `[--engram PATH] [--mmproj PATH] [--draft PATH] [--prefill] [--gen N] [--spec-k K] [--mtp-vocab V] [--capacity N] [--chunk 4096] [--layers-per-submit 2] [--timing]`.
+- Flags: `[--engram PATH] [--mmproj PATH] [--draft PATH] [--device INDEX|NAME] [--prefill] [--gen N] [--spec-k K] [--mtp-vocab V] [--capacity N] [--chunk 4096] [--layers-per-submit 2] [--timing]`.
+- Vulkan device selection: with multiple devices, use `build/engine --device 1 ...` for the second enumerated device, or `build/engine --device Radeon ...` for a unique case-insensitive name match. `serve.py --device INDEX|NAME ...` forwards the same value to its engine worker, including worker restarts. An unknown or ambiguous name fails at startup and lists the available `index:name` pairs; omit the flag to keep the automatic device choice.
 - Verification gates: `--check-decode`, `--check-mtp`, `--check-verify`, `--probe-vision`, `--trace`, `--layers`, `--probe`.
 - Queue priority: By default `build/engine` runs on a dedicated **async-compute** Vulkan queue at **`VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR`** (off the compositor's GFX ring, so the desktop stays responsive during prefill and decode; override with `ENGINE_GPU_QUEUE=gfx` or `ENGINE_GPU_PRIORITY=medium`). Prefill defaults to `--chunk 4096` (clamped to `--capacity`) and `--layers-per-submit 2`.
 - Vision encode: every image prints `vision: encoding WxH (P patches, U tokens, layers/submit=...)` before the ViT work and `vision: encoded in N ms` after it, so a crash inside image encode is obvious in the log. The ViT is submitted one layer at a time by default, which keeps each submission far below the amdgpu ring watchdog. `ENGINE_VIT_LAYERS_PER_SUBMIT=N` submits it in N-layer chunks instead, and `ENGINE_VIT_LAYERS_PER_SUBMIT=0` submits the whole encoder at once; unset, empty or garbage keeps one layer per submission.
 - Opt-in Qwen4 memory & speed environment variables:
   - `ENGINE_KV_Q8=1`: Enable Q8 KV cache (`-47%` KV memory, `272 B` vs `512 B` per head/position).
+  - `ENGINE_KV_Q4=1`: Enable Q4 KV cache for Qwen4 (`-72%` KV memory, `144 B` vs `512 B` per head/position; 128 packed int4 bytes + 8 FP16 block scales). If both Q4 and Q8 are enabled, Q8 takes precedence and a warning is printed.
   - `ENGINE_DENSE_SQ=4` (or `5`): Quantize Qwen4 dense projections and shared experts for decode (`+15–30%` 1-tok decode, frees `~3 GB` on EXL3).
   - `ENGINE_MTP_VOCAB_FILE=<path>`: Override the MTP draft shortlist order with a custom token-ID file (e.g. `vocab/qwen4_mtp_it.txt`, see `docs/mtp-vocab.md`).
   - `ENGINE_NO_WMMA=1`: Force the non-WMMA RDNA2 Wave32 fallback path on RDNA3 GPUs (automatically selected on GPUs without `VK_KHR_cooperative_matrix`, such as Radeon 680M / `gfx1033`).

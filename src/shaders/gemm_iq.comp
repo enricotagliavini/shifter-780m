@@ -1,0 +1,110 @@
+#version 460
+// llama.cpp GGUF experts (any type ggml_dec.glsl decodes) against Q8B activation records (FP32 scale per
+// 32 values in the header, INT8 codes at A8_CODES), MTP verify path; same sub-block math as gemv_iq.comp.
+// Grouped variant for prefill and MTP verify: gl_WorkGroupID.y is a work item over the records grouped by
+// expert (group.comp / group_small.comp). TM > 0: tiles[y] = (e << 16) | tile, TM records per tile;
+// TM = 0: tiles[y] = e (actExp list), all cnt[e] records. Each lane decodes its weight sub-blocks once per
+// NT records and dots them with every record's codes. Input record of grouped record r: tok ? tok[r] : r.
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint LANES = 32;
+layout(constant_id = 1) const uint TYPE = 22; // ggml type id
+
+layout(constant_id = 2) const uint OUT_FP16 = 0;
+layout(push_constant, scalar) uniform P {
+  uint64_t w, a8, out_, tiles, cnt, off, tok;
+  uint K, rowsPerExpert, rowBytes, a8Stride, outStride, outOff, tm;
+} p;
+layout(constant_id = 3) const uint NT = 8; // records per weight decode
+layout(constant_id = 4) const uint REP = 1; // row groups per workgroup (amortizes grid_load + barrier)
+
+#include "ggml_dec.glsl"
+
+
+// Contribution of one decoded sub-block ib to the NT accumulators.
+void rec_acc(uint ib, uint nc, uint64_t rec[NT], uint wq[8], float a0, float a1, float m0, float m1, inout float acc[NT]) {
+  [[unroll]] for (uint t = 0; t < NT; ++t) {
+    if (t < nc) {
+      V4 X4 = V4(rec[t] + A8_CODES);
+      uvec4 x0 = X4.v[ib * 2u], x1 = X4.v[ib * 2u + 1u];
+      int h0 = dotPacked4x8EXT(int(wq[0]), int(x0.x)) + dotPacked4x8EXT(int(wq[1]), int(x0.y)) +
+               dotPacked4x8EXT(int(wq[2]), int(x0.z)) + dotPacked4x8EXT(int(wq[3]), int(x0.w));
+      int h1 = dotPacked4x8EXT(int(wq[4]), int(x1.x)) + dotPacked4x8EXT(int(wq[5]), int(x1.y)) +
+               dotPacked4x8EXT(int(wq[6]), int(x1.z)) + dotPacked4x8EXT(int(wq[7]), int(x1.w));
+      float sd = a0 * float(h0) + a1 * float(h1);
+      if (HAS_OFF) {
+        const int one = 0x01010101;
+        int c0 = dotPacked4x8EXT(one, int(x0.x)) + dotPacked4x8EXT(one, int(x0.y)) +
+                 dotPacked4x8EXT(one, int(x0.z)) + dotPacked4x8EXT(one, int(x0.w));
+        int c1 = dotPacked4x8EXT(one, int(x1.x)) + dotPacked4x8EXT(one, int(x1.y)) +
+                 dotPacked4x8EXT(one, int(x1.z)) + dotPacked4x8EXT(one, int(x1.w));
+        sd -= m0 * float(c0) + m1 * float(c1);
+      }
+      acc[t] += F32(rec[t]).v[ib] * sd;
+    }
+  }
+}
+
+void main() {
+  grid_load(gl_LocalInvocationID.x, 128u);
+  barrier();
+
+  uint lane = gl_SubgroupInvocationID;
+  uint sub = lane / LANES, l = lane % LANES;
+  for (uint rep = 0; rep < REP; ++rep) {
+  uint r = ((gl_WorkGroupID.x * REP + rep) * 4 + gl_SubgroupID) * (32 / LANES) + sub;
+  if (r >= p.rowsPerExpert) return;
+  uint item = U32(p.tiles).v[gl_WorkGroupID.y];
+  uint expert, first, n;
+  if (p.tm != 0u) {
+    expert = item >> 16;
+    first = (item & 0xFFFFu) * p.tm;
+    n = min(p.tm, U32(p.cnt).v[expert] - first);
+  } else {
+    expert = item;
+    first = 0u;
+    n = U32(p.cnt).v[expert];
+  }
+  first += U32(p.off).v[expert];
+  uint64_t row = p.w + (uint64_t(expert) * p.rowsPerExpert + r) * p.rowBytes;
+
+  for (uint c0 = 0; c0 < n; c0 += NT) {
+    uint nc = min(NT, n - c0);
+    uint64_t rec[NT];
+    [[unroll]] for (uint t = 0; t < NT; ++t) {
+      uint g = first + c0 + min(t, nc - 1u);
+      uint src = p.tok != 0 ? U32(p.tok).v[g] : g;
+      rec[t] = p.a8 + uint64_t(src) * p.a8Stride;
+    }
+    float acc[NT];
+    [[unroll]] for (uint t = 0; t < NT; ++t) acc[t] = 0;
+    // Two sub-blocks per lane decoded together (K = 2048 with 32 lanes, K = 512 with 16: exactly two),
+    // so the weight loads of both are in flight at once. Same per-record accumulation order as before.
+    uint ib = l;
+    for (; ib + LANES < p.K / 32u; ib += 2u * LANES) {
+      uint wq[8], wq2[8];
+      float a0, a1, m0, m1, b0, b1, n0, n1;
+      dec32(row + uint64_t(ib / SPB) * BLK, ib % SPB, wq, a0, a1, m0, m1);
+      dec32(row + uint64_t((ib + LANES) / SPB) * BLK, (ib + LANES) % SPB, wq2, b0, b1, n0, n1);
+      rec_acc(ib, nc, rec, wq, a0, a1, m0, m1, acc);
+      rec_acc(ib + LANES, nc, rec, wq2, b0, b1, n0, n1, acc);
+    }
+    if (ib < p.K / 32u) {
+      uint wq[8];
+      float a0, a1, m0, m1;
+      dec32(row + uint64_t(ib / SPB) * BLK, ib % SPB, wq, a0, a1, m0, m1);
+      rec_acc(ib, nc, rec, wq, a0, a1, m0, m1, acc);
+    }
+    [[unroll]] for (uint t = 0; t < NT; ++t) {
+      float a = (LANES == 16u) ? subgroupClusteredAdd(acc[t], 16u) : subgroupAdd(acc[t]);
+      if (l == 0 && t < nc) {
+        uint64_t o = uint64_t(first + c0 + t) * p.outStride + p.outOff + r;
+        if (OUT_FP16 != 0u) F16(p.out_ + o * 2u).v[0] = float16_t(a);
+        else F32(p.out_ + o * 4u).v[0] = a;
+      }
+    }
+  }
+  }
+}

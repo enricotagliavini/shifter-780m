@@ -104,6 +104,10 @@ Checkpoint::Checkpoint(const std::filesystem::path &path) {
     load_exl3_dir(path);
     return;
   }
+  if (is_llama_gguf(path)) {
+    load_llama_gguf(path);
+    return;
+  }
   fd_ = ::open(path.c_str(), O_RDONLY);
   if (fd_ < 0)
     throw Error("cannot open " + path.string());

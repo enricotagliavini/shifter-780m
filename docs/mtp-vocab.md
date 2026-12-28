@@ -34,6 +34,41 @@ The engine takes the ids in the file first, then fills the shortlist in its defa
 sets the size. It logs `mtp: draft shortlist order from ... (N ids, then default order)` at load time. With
 `ENGINE_MTP_VOCAB_FILE` unset nothing changes.
 
+## Add Cyrillic tokens without a training corpus
+
+For a fixed baseline, both tools keep the existing draft IDs and then
+add tokens containing a complete Cyrillic character. ByteLevel fragments
+that do not decode to a full character do not count. The tools use only
+the tokenizer and proposal metadata. They need no sample conversations.
+
+Run the command for your checkpoint in the server's Python environment.
+Use a fresh output path. The file contains draft IDs in the format read
+by `ENGINE_MTP_VOCAB_FILE`.
+
+```sh
+# Qwen4 EXL3
+python tools/build_qwen4_cyrillic_vocab.py --tokenizer "$MODEL/tokenizer.json" \
+    --base-size 65536 --size 83768 --out q4.txt
+
+# Qwen3.6 Shifter SQ4 GGUF
+python tools/build_qwen36_cyrillic_vocab.py --model "$SQ4_MODEL" \
+    --base-size 65536 --out q36.txt
+```
+
+Set `ENGINE_MTP_VOCAB_FILE` to the absolute path of the file and pass the
+reported `size` to `serve.py --mtp-vocab`. For example, the Qwen4 command
+requests 83768 rows including the 56 IDs the engine reserves. That number
+is an example for one tokenizer. The SQ4 tool reads the embedded proposal
+order, accounts for promoted control tokens, and chooses the smallest
+multiple of four that fits unless given `--size`. Keep the two files
+separate. Rebuild when changing tokenizer or checkpoint.
+
+A larger draft head can take longer. Compare against both the original
+shortlist and a default shortlist of the same size, with the same prompts
+and sampling settings. Check accepted tokens and elapsed generation time
+on both code and natural language. The target vocabulary stays unchanged.
+Coverage of tokenizer entries alone cannot predict throughput.
+
 ## Measured effect (Radeon 780M)
 
 The setup:

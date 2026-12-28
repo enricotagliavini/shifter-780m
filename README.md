@@ -19,7 +19,7 @@ Headlined by **[Qwen4-35B-A3B](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B
 
 Zen 4 laptops and mini-PCs with a Radeon 780M iGPU and unified DDR5 memory can comfortably hold 35B MoE models, but generic Vulkan backends leave huge prompt-processing speed on the table when reading large codebases or multi-turn chats.
 
-`shifter-780m` combines **Shifter integer quantization** and **native EXL3 trellis quantization** with hand-tuned **RDNA3 cooperative-matrix Vulkan shaders** (including FA3/FA4-style pipelined transposed FlashAttention, LPT causal scheduling, bank-conflict-free in-register `V` transposes, token-major fused H512/H128+MoE quantization, WMMA GDN block inversion, and WMMA ViT FlashAttention), reaching **1,005–1,026 tok/s prefill on Qwen4** and **1,205 tok/s prefill on Qwen3.6** (`2.8–3.4×` faster than `llama.cpp` Vulkan on the exact same machine), plus lossless speculative decoding for **33–55 tok/s generation**:
+`shifter-780m` combines **Shifter integer quantization** and **native EXL3 trellis quantization** with hand-tuned **RDNA3 cooperative-matrix Vulkan shaders** (including FA3/FA4-style pipelined transposed FlashAttention, LPT causal scheduling, bank-conflict-free in-register `V` transposes, token-major fused H512/H128+MoE quantization, column-permuted fused SwiGLU epilogues, WMMA GDN block inversion, and WMMA ViT FlashAttention with fused GELU), reaching **1,040–1,054 tok/s prefill on Qwen4** and **1,260 tok/s prefill on Qwen3.6** (`2.95–3.56×` faster than `llama.cpp` Vulkan on the exact same machine), plus lossless speculative decoding for **33–55 tok/s generation**:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/charts/prefill-dark.svg">
@@ -36,9 +36,9 @@ Zen 4 laptops and mini-PCs with a Radeon 780M iGPU and unified DDR5 memory can c
 | Model | Hugging Face Repo | Prefill (`4K–8K`) | Decode (1-tok) | Decode (Speculative) | Memory | Details |
 |---|---|---:|---:|---:|---|---|
 | **Qwen4-35B-A3B (`EXL3 4.17bpw`)** *(Text + Vision)* | [`turboderp/Qwen4-35B-A3B-exl3`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) | **995–1,036 tok/s** *(warm)* | **25.0 tok/s** *(29.5 w/ `DENSE_SQ=4`)* | **43.6–47.1 tok/s** *(MTP `K=3`, 1K–4K)* | `~20.9 GiB` + `889 MB` ViT | [`docs/qwen4.md`](docs/qwen4.md) |
-| **Qwen4-35B-A3B (`SHI4`)** *(Text + Vision)* | [`chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF) | **1,017–1,026 tok/s** *(warm)* / **807 tok/s** *(cold)* | **22.1–22.5 tok/s** | **39.3–40.4 tok/s** *(MTP `K=3`, 1K–4K)* | `~22.9 GiB` + `889 MB` ViT | [`docs/qwen4.md`](docs/qwen4.md) |
+| **Qwen4-35B-A3B (`SHI4`)** *(Text + Vision)* | [`chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF) | **1,040–1,054 tok/s** *(warm)* / **807 tok/s** *(cold)* | **22.1–22.5 tok/s** | **39.3–40.4 tok/s** *(MTP `K=3`, 1K–4K)* | `~22.9 GiB` + `889 MB` ViT | [`docs/qwen4.md`](docs/qwen4.md) |
 | **Inkling-2-Mini** *(Looped MoE + DSpark)* | [`chrisjaustin/Inkling-2-Mini-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Inkling-2-Mini-SHI4-GGUF) | **702–715 tok/s** | **18.9 tok/s** | **41.7 tok/s** *(coding, `DSpark K=7`)* | `16.70 GiB` + `406 MiB` | [`docs/inkling2.md`](docs/inkling2.md) |
-| **Qwen3.6-35B-A3B** *(Fastest Baseline)* | [`hif1000/Qwen3.6-35B-A3B-SQ4-GGUF`](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF) | **1,168–1,205 tok/s** *(`2.8–3.4× llama.cpp`)* | **27.4 tok/s** | **49.7–54.9 tok/s** *(coding, MTP `K=3`)* | `~21.8 GiB` | [`docs/qwen36.md`](docs/qwen36.md) |
+| **Qwen3.6-35B-A3B** *(Fastest Baseline)* | [`hif1000/Qwen3.6-35B-A3B-SQ4-GGUF`](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF) | **1,218–1,260 tok/s** *(`2.95–3.56× llama.cpp`)* | **27.4 tok/s** | **49.7–54.9 tok/s** *(coding, MTP `K=3`)* | `~21.8 GiB` | [`docs/qwen36.md`](docs/qwen36.md) |
 
 *Measured on an AMD Ryzen 7 8745HS (Zen 4 / Radeon 780M, DDR5-5600, Mesa RADV). See [`PERFORMANCE.md`](PERFORMANCE.md) for full `llama.cpp` Vulkan comparisons. On **RDNA2 / Radeon 680M (`gfx1033`)** (Ryzen 7 7735HS, 32 GB LPDDR5), the automatic Wave32 fallback path reaches **522 tok/s** prefill (`3.67× llama.cpp` Vulkan) and **31–34 tok/s** MTP decode on Qwen4 EXL3 `3.17bpw` with full ViT vision support (contributed by [`@milkboyinchina`](https://github.com/milkboyinchina) in #29).*
 
@@ -114,6 +114,17 @@ Download from [`hif1000/Qwen3.6-35B-A3B-SQ4-GGUF`](https://huggingface.co/hif100
 
 *(Upstream model: [`Qwen/Qwen3.6-35B-A3B`](https://huggingface.co/Qwen/Qwen3.6-35B-A3B). Technical details: [`docs/qwen36.md`](docs/qwen36.md).)*
 
+#### Option D: Qwen4-35B-A3B from llama.cpp GGUF quants (Unsloth, 24 GB machines)
+
+Standard llama.cpp GGUF quants run directly, with the experts, head and MTP block kept in their ggml quantization (`Q4_0`…`Q8_0`, `Q2_K`…`Q6_K`, `IQ1_S`…`IQ4_XS`, `IQ4_NL`, `MXFP4`). With [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) `UD-IQ2_S` the server holds ~16.6 GiB at 128K context, so it fits a 24 GB machine:
+
+```sh
+.venv/bin/hf download unsloth/Qwen4-35B-A3B-GGUF \
+  --include "UD-IQ2_S/*" "mmproj-F16.gguf" --local-dir models/qwen4-gguf
+```
+
+*(Run command, supported types, kernel tests and known gaps: [`docs/gguf.md`](docs/gguf.md).)*
+
 ### 3. Start the OpenAI-compatible server
 
 Use the launcher script for your model (serves on `http://127.0.0.1:8000/v1`, auto-detecting the Qwen4 engram and `mmproj-F16.gguf`):
@@ -162,10 +173,12 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 ## Everyday Server Highlights
 
 - **Zero-config auto-detection:** `serve.py` picks the right architecture, tokenizer, chat template, tool-call parser, speculative drafter defaults (`--spec-k 3` for Qwen4/Qwen3.6, `--spec-k 7` for Inkling + DSpark), and companion `mmproj-F16.gguf` / engram files automatically.
+- **Vulkan device selection:** On multi-device systems, pass `--device INDEX` (zero-based) or `--device NAME` to `serve.py` or `build/engine`; the default remains automatic integrated/discrete GPU selection. See [`SERVING.md`](SERVING.md) for name matching and error behavior.
 - **Responsive desktop while generating:** Runs on a dedicated low-priority Vulkan async-compute queue (`VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR`), keeping your compositor smooth even during 4,000-token prefills.
 - **Instant multi-turn reuse (4-tier KV prefix cache):** Reuses live GPU state, GPU snapshots, pinned system prompts, and disk caches (`~/.cache/shifter-780m/`), including collision-free `(image_token_id, sha256)` prefix matching across Qwen4 image turns.
 - **Prefill progress heartbeats:** Streaming `/v1/chat/completions` emits an OpenAI-compatible `"prefill"` progress chunk roughly every `0.5` seconds during long prefills (`done`, `total`, `tok_s`, `eta_s`), so coding agents know prefill progress and don't time out waiting for the first token.
-- **Sparse paged 200K virtual context:** Allocates KV physical memory only as your conversation grows (`--capacity 204800` default), with automatic GTT fallback when the device-local heap is full and opt-in Q8 KV cache (`ENGINE_KV_Q8=1`, `-47%` KV memory) + SQ4/SQ5 dense weights (`ENGINE_DENSE_SQ=4`, `+20%` 1-tok decode, frees `~3 GB`) for tight-RAM 24–32 GB machines.
+- **llama.cpp-compatible slot status and actions:** `GET /slots` reports the single sampling slot in llama.cpp's format (busy state, live prompt/decoded token counts), and `?fail_on_no_slot=1` turns it into a load gate (`--no-slots` disables it). With `--slot-save-path DIR`, `POST /slots/0?action=save|restore|erase` saves, restores and erases the live conversation in llama.cpp's shapes (shifter-internal save format; a busy slot answers `503` instead of deferring).
+- **Sparse paged 200K virtual context:** Allocates KV physical memory only as your conversation grows (`--capacity 204800` default), with automatic GTT fallback when the device-local heap is full and opt-in Q8/Q4 KV cache (`ENGINE_KV_Q8=1` / `ENGINE_KV_Q4=1`, `-47%` / `-72%` KV memory) + SQ4/SQ5 dense weights (`ENGINE_DENSE_SQ=4`, `+20%` 1-tok decode, frees `~3 GB`) for tight-RAM 24–32 GB machines.
 
 ---
 
@@ -175,6 +188,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
   - **[`docs/qwen4.md`](docs/qwen4.md)** — Qwen4-35B-A3B (`qwen4exp`) architecture, SSD engram, F16 ViT + 3D MRoPE, benchmarks, and tools ([HF](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF)).
   - **[`docs/inkling2.md`](docs/inkling2.md)** — Inkling-2-Mini + DSpark (`inkling2_loop`) architecture, drafter breakdowns, benchmarks, and tools ([HF](https://huggingface.co/chrisjaustin/Inkling-2-Mini-SHI4-GGUF)).
   - **[`docs/qwen36.md`](docs/qwen36.md)** — Qwen3.6-35B-A3B (`qwen35`) benchmarks vs. `llama.cpp`, MTP verifier breakdown, and checkpoint spec ([HF](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF)).
+  - **[`docs/gguf.md`](docs/gguf.md)** — Qwen4-35B-A3B from llama.cpp GGUF quants (Unsloth `UD-*`): supported types, the `gemv_iq` / `gemm_iq` / `gemm_iqh` kernels, bit-exact tests, results on a 24 GB 780M.
 - **Serving & internals:**
   - **[`SERVING.md`](SERVING.md)** — Full `serve.py` & `build/engine` CLI flags, thinking/sampling parameters, Qwen4 image API details, OpenAI SSE `"prefill"` extension schema, and OpenCode (`opencode.json`) configuration.
   - **[`PERFORMANCE.md`](PERFORMANCE.md)** — Detailed benchmarks against `llama.cpp` Vulkan, kernel timings, and accuracy gates.
@@ -201,5 +215,9 @@ Community performance & reliability contributions:
 - **[`@luispabon`](https://github.com/luispabon)** for per-layer ViT submissions fixing large-image GPU watchdog timeouts (#25), opt-in Qwen4 reasoning token budgets (#28), and automatic worker recovery after GPU context loss (#17).
 - **[`@takoa`](https://github.com/takoa)** for fixing the inter-subgroup `sRem` race and partial-wave streaming histogram overcount in QSA Top-K (#30).
 - **[`@milkboyinchina`](https://github.com/milkboyinchina)** for full RDNA2 / Radeon 680M (`gfx1033`) support — runtime WMMA gating, Wave32 `dp4a`/FP32-FMA prefill, dense/QSA FlashAttention, and ViT fallback shaders, MTP verify fallbacks, and `ENGINE_NO_WMMA=1` (#29).
+
+Community packaging & integrations:
+
+- **[`@enricotagliavini`](https://github.com/enricotagliavini)** for [`shifter-780m-rpm`](https://github.com/enricotagliavini/shifter-780m-rpm) — Fedora/RPM packaging and a llama-server compatibility layer for using shifter-780m with tools like Lemonade AI.
 
 Apache License 2.0 — see [`LICENSE`](LICENSE). Third-party `third_party/nlohmann/json.hpp` is MIT-licensed.

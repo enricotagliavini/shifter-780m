@@ -4,10 +4,10 @@
 // - Shared KV[64 * 33] (33.8 KB) + Ps[8][128] (16.4 KB) = 50.2 KB LDS.
 // - Overlaps V global loads with S^T WMMAs and next-K global loads with O^T WMMAs.
 #include "common.glsl"
-layout(constant_id = 2) const uint KVQ8 = 0; // 1 = Q8 KV rows (see common.glsl)
-const uint KVROW = KVQ8 != 0u ? KVQ8_ROW : 512u;
-#define KLD(r, c) (KVQ8 != 0u ? kvq8_ld8(kvKB + uint64_t(r) * KVQ8_ROW, (c)) : K.v[(r) * 32u + (c)])
-#define VLD(r, c) (KVQ8 != 0u ? kvq8_ld8(kvVB + uint64_t(r) * KVQ8_ROW, (c)) : V.v[(r) * 32u + (c)])
+layout(constant_id = 2) const uint KVFMT = 0; // 0 = FP16, 1 = Q8, 2 = Q4
+const uint KVROW = KVFMT == 1u ? KVQ8_ROW : KVFMT == 2u ? KVQ4_ROW : 512u;
+#define KLD(r, c) kv_ld8(kvKB + uint64_t(r) * KVROW, (c), KVFMT)
+#define VLD(r, c) kv_ld8(kvVB + uint64_t(r) * KVROW, (c), KVFMT)
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_vote : require

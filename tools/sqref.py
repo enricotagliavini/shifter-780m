@@ -73,10 +73,14 @@ class Gguf:
             dtype, off = u("IQ")
             self.table[name] = off
         self.data = (p + 31) // 32 * 32
+        self.storage = {}
+        if "shifter.model_map" not in self.meta:
+            # A plain llama.cpp GGUF (e.g. Unsloth): metadata and tensor table only, no Shifter map.
+            self.map = None
+            return
         self.map = json.loads(self.meta["shifter.model_map"])
         # The map's storage offsets describe Shifter's source artifact; the
         # GGUF tensor table is authoritative. Expert stacks are renamed.
-        self.storage = {}
         layers = self.map["model_components"]["text"]["config"]["num_hidden_layers"]
         for e in self.map["storage"]:
             name = e["name"] if e["name"] in self.table else gguf_name(e["name"], layers)

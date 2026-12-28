@@ -100,18 +100,18 @@ def build_prefill(mode):
     out.extend(legend_row([("blue", "shifter-780m (SQ4 / EXL3 4.17bpw)"), ("green", "shifter-780m (Qwen4 SHI4)"), ("grey", "llama.cpp Vulkan (Q4_K_M)")], 61.0, t))
 
     left_rows = [
-        {"label": "1K tokens", "bars": [(1002, "blue", True), (435, "grey", False)], "badge": "2.30×"},
-        {"label": "4K tokens", "bars": [(1205, "blue", True), (427, "grey", False)], "badge": "2.82×"},
-        {"label": "8K tokens", "bars": [(1168, "blue", True), (342, "grey", False)], "badge": "3.42×"},
+        {"label": "1K tokens", "bars": [(1030, "blue", True), (435, "grey", False)], "badge": "2.37×"},
+        {"label": "4K tokens", "bars": [(1260, "blue", True), (427, "grey", False)], "badge": "2.95×"},
+        {"label": "8K tokens", "bars": [(1218, "blue", True), (342, "grey", False)], "badge": "3.56×"},
     ]
     right_rows = [
-        {"label": "1K tokens", "bars": [(785, "blue", True), (801, "green", True)]},
-        {"label": "4K tokens", "bars": [(1021, "blue", True), (1017, "green", True)]},
-        {"label": "8K tokens", "bars": [(995, "blue", True), (1026, "green", True)]},
+        {"label": "1K tokens", "bars": [(785, "blue", True), (837, "green", True)]},
+        {"label": "4K tokens", "bars": [(1021, "blue", True), (1054, "green", True)]},
+        {"label": "8K tokens", "bars": [(995, "blue", True), (1040, "green", True)]},
     ]
     fmt = lambda v: f"{int(v):,}"
-    out.extend(render_panel(22, 84, 388, 190, "Qwen3.6-35B-A3B vs. llama.cpp (tok/s)", left_rows, 1250.0, 180.0, 74.0, t, fmt))
-    out.extend(render_panel(430, 84, 388, 190, "Qwen4-35B-A3B: EXL3 vs. SHI4 (tok/s)", right_rows, 1250.0, 220.0, 74.0, t, fmt))
+    out.extend(render_panel(22, 84, 388, 190, "Qwen3.6-35B-A3B vs. llama.cpp (tok/s)", left_rows, 1300.0, 180.0, 74.0, t, fmt))
+    out.extend(render_panel(430, 84, 388, 190, "Qwen4-35B-A3B: EXL3 vs. SHI4 (tok/s)", right_rows, 1300.0, 220.0, 74.0, t, fmt))
     out.append("</svg>")
     return "\n".join(out) + "\n"
 

@@ -1,0 +1,26 @@
+#version 460
+// RMSNorm + gate of gdn_rec_s4.comp's raw outputs, in place (same expressions as the fused gdn_rec_s.comp).
+// Grid (vHeads, T), one 32-lane subgroup per head and token.
+#include "common.glsl"
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint QWEN4 = 0;
+layout(push_constant, scalar) uniform P {
+  uint64_t qkv, ab, alog, dtb, stateIn, stateOut, out_, normW, gate;
+  uint qkHeads, vHeads, T, C, gateStride;
+  float eps;
+} p;
+void main() {
+  uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, lane = gl_SubgroupInvocationID;
+  uint64_t oOff = uint64_t(t) * p.vHeads * 128u * 4u + uint64_t(h) * 128u * 4u;
+  vec4 xv = F4(p.out_ + oOff).v[lane];
+  float ss = subgroupAdd(dot(xv, xv));
+  float inv = inversesqrt(ss * (1.0 / 128.0) + p.eps);
+  uvec2 ws = V2U(p.normW).v[lane];
+  vec4 w4 = vec4(uintBitsToFloat(ws.x << 16), uintBitsToFloat(ws.x & 0xFFFF0000u),
+                 uintBitsToFloat(ws.y << 16), uintBitsToFloat(ws.y & 0xFFFF0000u));
+  uint64_t gOff = uint64_t(t) * p.gateStride * 4u + uint64_t(h) * 128u * 4u;
+  vec4 gv = F4(p.gate + gOff).v[lane];
+  vec4 sgv = (QWEN4 != 0u) ? (vec4(1.0) / (vec4(1.0) + exp(-gv)))
+                           : (gv / (vec4(1.0) + exp(-gv)));
+  F4(p.out_ + oOff).v[lane] = xv * inv * w4 * sgv;
+}

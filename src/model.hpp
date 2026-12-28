@@ -3,6 +3,7 @@
 
 #include "checkpoint.hpp"
 #include "dspark.hpp"
+#include "kv_layout.hpp"
 #include "ple.hpp"
 #include "vision.hpp"
 #ifdef WITH_HSA
@@ -13,6 +14,7 @@
 #include <array>
 #include <functional>
 #include <map>
+#include <future>
 #include <memory>
 #include <set>
 #include <string>
@@ -23,13 +25,14 @@ namespace eng {
 struct Options {
   uint32_t capacity = 204800; // KV positions (200K sparse paged by default)
   bool verbose = false;
+  std::string device;
   bool timing = false; // per-stage GPU timestamps
   bool trace = false;  // keep the residual after every layer (last_trace)
   bool a4 = false;     // prefill SHI4 projections with A4 activations (3-product profile)
   bool a4hsa = false;  // ... on native INT4 WMMA through HSA (experimental, see README)
   std::filesystem::path hipDir; // a4.hsaco, gemm.hsaco (default: spv/../hip)
   uint32_t chunk = 4096; // prefill tokens per batch
-  uint32_t layersPerSubmit = 2; // prefill layers per GPU submission
+  uint32_t layersPerSubmit = 4; // prefill layers per GPU submission (4 measured ~+3.8% prefill vs 2, same RAM/outputs)
   bool mtp = false;             // load MTP/DSpark weights and maintain draft KV cache
   uint32_t specK = 0;           // speculative draft tokens per step (0 = off; >0 enables mtp)
   uint32_t mtpVocab = 32768;    // MTP draft shortlist size (0 = full vocab)
@@ -37,6 +40,7 @@ struct Options {
   std::filesystem::path draft;  // optional DSpark draft GGUF for Inkling-2-Mini
   std::filesystem::path engram; // optional PLE engram GGUF for Qwen4-35B-A3B
   std::filesystem::path mmproj; // optional vision mmproj GGUF for Qwen4-35B-A3B
+  std::filesystem::path mtpFile; // optional standalone MTP safetensors override (e.g. mtp4.safetensors)
 };
 
 struct ImageSpan {
@@ -58,6 +62,7 @@ public:
   const sq::Checkpoint &checkpoint() const { return ck_; }
   uint32_t position() const { return pos_; }
   uint32_t capacity() const { return opt_.capacity; }
+  uint64_t kv_row_size() const { return kv_row_bytes(); }  // bytes per KV row and head (512 FP16, 272 Q8, 144 Q4)
   void reset();
   // Prefix reuse: save / restore the recurrent state and position (and the
   // logits of the last step) in a GPU-side slot. When saveKv is true, also
@@ -72,7 +77,7 @@ public:
   void prefill_multimodal(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> &images);
   VisionModel *vision() { return vision_.get(); }
   bool vision_enabled() const { return vision_ != nullptr; }
-  uint64_t kv_row_bytes() const { return kvQ8_ ? kvElemBytes_ : 512u; }
+  uint64_t kv_row_bytes() const { return (kvQ8_ || kvQ4_) ? kvElemBytes_ : 512u; }
   using ProgressFn = std::function<void(uint32_t doneTokens, uint32_t totalTokens)>;
   void set_progress_cb(ProgressFn cb) { progressCb_ = std::move(cb); }
   // Prefill `ids`, returning log p(targets[i] | ids[0..i]) for every position.
@@ -102,6 +107,10 @@ public:
   // snapshots GDN state, runs all tokens in one GPU submission, returns all T
   // full-vocab logit vectors without advancing pos_. Follow with verify_commit.
   static constexpr uint32_t MaxVerify = 8;
+  // Max (split * token) row-slots of the 258-float attention partial buffer.
+  // Covers FA split-K (fa_splits is bounded by this), dense verify, and
+  // QSA verify chunks = T*(qsaTop/32)+1 (max 8*8*129=1032 <= 1280).
+  static constexpr uint32_t PartMaxTokens = 1280;
   uint32_t max_verify() const { return isInkling_ ? 8u : 5u; }
   bool is_inkling() const { return isInkling_; }
   bool is_qwen4() const { return isQwen4_; }
@@ -110,6 +119,10 @@ public:
   // Commit the first `keep` tokens (1 <= keep <= tokens.size()) from the last
   // verify_forward: rolls back GDN state if keep < tokens.size(), refreshes
   // MTP KV for accepted tokens, updates mtp_last_h, advances pos_ += keep.
+  // Start reading the PLE engram rows of the next round's first token in the background, before the commit
+  // (they are read from the SSD; the draft's own prefetch then finds them cached). Only a cache warm-up:
+  // a wrong guess costs one extra read, results are unchanged.
+  void ple_prefetch_after_commit(const std::vector<uint32_t> &batch, uint32_t keep, uint32_t nextTok);
   void verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
                      const std::vector<float> &finalLogits, bool mtpHasFirst = true);
   // Debug: run one layer at position() on residual x (state as it stands).
@@ -150,7 +163,21 @@ private:
   void record_mtp_kv_batch(uint64_t embAddr, uint64_t hidAddr, uint32_t Tn, uint32_t mtpPos0);
   void embed_token(uint32_t token, float *dst) const;
   uint32_t kv_slice_count() const;
+  uint64_t allocate_kv_banks(uint32_t layers);
+  void reset_kv_banks();
+  uint32_t kv_bank_count() const { return 1u + uint32_t(kvExtra_.size()); }
+  vk::Buffer &kv_bank(uint32_t bank) { return bank ? kvExtra_.at(bank - 1) : kv_; }
+  uint32_t kv_bank_slices(uint32_t bank) const;
+  uint64_t kv_layer_address(uint32_t layer);
+  void reserve_snapshot_kv(std::vector<vk::Buffer> &banks, uint32_t positions);
   void ensure_kv(uint32_t needPositions);
+public:
+  // Give back the KV/QSA slabs above max(keepPositions, position) (rounded up to a slab).
+  // Returns the positions still committed.
+  uint32_t trim_kv(uint32_t keepPositions);
+  // Bytes of KV + QSA memory per context position (what one parked or live token costs).
+  uint64_t kv_bytes_per_position() const;
+private:
   void collect_timing();
   // ---- A4 prefill on native INT4 WMMA (HSA), see prefill.cpp
   void init_a4();
@@ -266,12 +293,19 @@ private:
   std::map<std::string, vk::Buffer> scaleMaps_; // expert -> input-scale row
   std::set<std::string> unitInScale_;           // weights verified to have unit inputScale & unrotated
   vk::Buffer scratch_, state_, kv_, io_, batch_;
+  KvLayout kvLayout_;
+  std::vector<vk::Buffer> kvExtra_;
   vk::Buffer mtpShortlist_, mtpHeadCore_, mtpHeadScale_, mtpArgmaxBuf_;
+  // GGML output head through gemm_iq: zeros (tile list / offsets) and per-T record counts (cnt[0] = T).
+  vk::Buffer ggHeadZero_, ggHeadCnt_;
   vk::Buffer specState_, specGdnQkv_, specGdnAb_, specHiddens_, specTaps_;
   uint32_t lastVerifyT_ = 0;
   std::vector<uint32_t> mtpVocabIds_;
   std::unique_ptr<DsparkEngine> dspark_;
   std::unique_ptr<ple::EngramTable> pleTable_;
+  std::future<void> pleFut_; // early PLE prefetch for the next round (after pleTable_: joined first on destruction)
+  uint32_t gdnSpl_ = 4; // verify GDN recurrence: workgroups per head (ENGINE_GDN_SPL)
+  uint32_t iqRep_ = 1; // gemm_iq row groups per workgroup (ENGINE_IQ_REP)
   std::unique_ptr<VisionModel> vision_;
   bool isInkling_ = false;
   bool isQwen4_ = false;
@@ -287,8 +321,10 @@ private:
   uint32_t qsaCommitted_ = 0;
   uint32_t kvElemBytes_ = 512;
   bool kvQ8_ = false;              // ENGINE_KV_Q8=1: Qwen4 KV rows = 256 int8 + 8 fp16 block maxima (272 B)
-  uint32_t kvSlabTokens_ = 1024;   // sparse KV commit granularity (4096 for Q8 rows: 4096 * 272 = 17 * 64 KiB)
+  bool kvQ4_ = false;              // ENGINE_KV_Q4=1: Qwen4 KV rows = 256 int4 + 8 fp16 block maxima (144 B)
+  uint32_t kvSlabTokens_ = 1024;   // sparse KV commit granularity (4096 for Q8/Q4 keeps 64 KiB-aligned binds)
   bool mtpEnabled_ = false;
+  bool permGateUp_ = false; // 16-row interleaved gate/up experts for fused SwiGLU epilogue
   uint32_t mtpKvLayer_ = 0;
   uint32_t gdnLayers_ = 0;
   uint32_t kvCommitted_ = 0;
@@ -311,7 +347,7 @@ private:
   ProgressFn progressCb_;
   struct Snapshot {
     vk::Buffer state;
-    vk::Buffer kv;
+    std::vector<vk::Buffer> kv;
     vk::Buffer dsparkKv;
     vk::Buffer qsaRawK;
     vk::Buffer qsaPooledK;

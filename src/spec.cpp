@@ -116,7 +116,7 @@ void Model::verify_layer(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t gdnIdx
     stamp("gdn.out");
   } else {
     uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kv_row_bytes();
-    uint64_t kc = kv_.address + uint64_t(attnIdx) * 2 * kvBytes, vc = kc + kvBytes;
+    uint64_t kc = kv_layer_address(attnIdx), vc = kc + kvBytes;
     const uint32_t QW = (2 * c.heads + 2 * c.kvHeads) * 256;
 
     verify_linear(p + "attention.query", R("xn"), Tn, R("big"), QW);
@@ -202,7 +202,7 @@ void Model::verify_layer(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t gdnIdx
   // SwiGLU + quant for routed down & shared down.
   QuantPush q2{R("gu"), addr(dw.signs), addr(dw.inputScale), R("rexp"), scale_map(dw), 0,
                R("rece"), F, 2 * F, 0, 0, Rec};
-  gpu_.dispatch(quant_pipe(F, true), q2, Tn * E);
+  gpu_.dispatch(permGateUp_ ? pipe_["quant_swiglu_p_512"] : quant_pipe(F, true), q2, Tn * E);
   verify_linear(p + "moe.shared.down", R("gus"), Tn, R("ys"), H, 0, 0, 0, true, 2 * F);
   gpu_.barrier();
   stamp("moe.quant2");
@@ -412,7 +412,7 @@ void Model::verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
         verify_linear("mtp.layers.0.attention.query", R("xn"), mtpCount, R("big"), QW);
         gpu_.barrier();
         uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kv_row_bytes();
-        uint64_t kc = kv_.address + uint64_t(mtpKvLayer_) * 2 * kvBytes, vc = kc + kvBytes;
+        uint64_t kc = kv_layer_address(mtpKvLayer_), vc = kc + kvBytes;
         PrepPush pp{R("big"), addr(ck_.param_tensor("mtp/layers/0/attention/query_norm")),
                     addr(ck_.param_tensor("mtp/layers/0/attention/key_norm")), R("q"), kc, vc, 0,
                     c.heads, c.kvHeads, mtpPos0, opt_.capacity, c.rotaryDim, QW, c.eps, c.ropeTheta};

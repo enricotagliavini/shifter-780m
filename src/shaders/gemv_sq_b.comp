@@ -83,28 +83,7 @@ uint sq6_quad(uint p24, uint st) {
   return sq_biased_finish(lanes, st);
 }
 
-void main() {
-  uint lane = gl_SubgroupInvocationID;
-  uint sub = lane / LANES, l = lane % LANES;
-  uint r = (gl_WorkGroupID.x * 4u + gl_SubgroupID) * (32u / LANES) + sub;
-  if (r >= p.rowsPerExpert) return;
-
-  uint expert = 0u, cnt = p.T, base = 0u;
-  if (p.actExp != 0) {
-    expert = U32(p.actExp).v[gl_WorkGroupID.y];
-    cnt = U32(p.cntBuf).v[expert];
-    base = U32(p.offBuf).v[expert];
-  }
-  uint64_t g = uint64_t(expert) * p.rowsPerExpert + r;
-  uint blocks = p.K / 32u;
-  uint64_t rowBase = g * blocks * BB;
-
-  int acc[MAX_T];
-  [[unroll]] for (uint t = 0; t < MAX_T; ++t) acc[t] = 0;
-
-  for (uint b = l; b < blocks; b += LANES) {
-    uint a[7];
-    load_block(rowBase + b * BB, a);
+void block_dot(uint a[7], uint b, uint cnt, uint base, inout int acc[MAX_T]) {
     uint states = a[BITS] & 0xFFu;
     uint s0 = (states >> 0) & 3u, s1 = (states >> 2) & 3u, s2 = (states >> 4) & 3u, s3 = (states >> 6) & 3u;
     uint q0, q1, q2, q3, q4, q5, q6, q7;
@@ -151,6 +130,40 @@ void main() {
                 + dotPacked4x8EXT(int(q7), int(x1.w));
       }
     }
+}
+
+void main() {
+  uint lane = gl_SubgroupInvocationID;
+  uint sub = lane / LANES, l = lane % LANES;
+  uint r = (gl_WorkGroupID.x * 4u + gl_SubgroupID) * (32u / LANES) + sub;
+  if (r >= p.rowsPerExpert) return;
+
+  uint expert = 0u, cnt = p.T, base = 0u;
+  if (p.actExp != 0) {
+    expert = U32(p.actExp).v[gl_WorkGroupID.y];
+    cnt = U32(p.cntBuf).v[expert];
+    base = U32(p.offBuf).v[expert];
+  }
+  uint64_t g = uint64_t(expert) * p.rowsPerExpert + r;
+  uint blocks = p.K / 32u;
+  uint64_t rowBase = g * blocks * BB;
+
+  int acc[MAX_T];
+  [[unroll]] for (uint t = 0; t < MAX_T; ++t) acc[t] = 0;
+
+  // Two blocks per lane in flight (K=2048: all loads of a lane issue together).
+  uint b = l;
+  for (; b + LANES < blocks; b += 2u * LANES) {
+    uint a[7], a2[7];
+    load_block(rowBase + b * BB, a);
+    load_block(rowBase + (b + LANES) * BB, a2);
+    block_dot(a, b, cnt, base, acc);
+    block_dot(a2, b + LANES, cnt, base, acc);
+  }
+  if (b < blocks) {
+    uint a[7];
+    load_block(rowBase + b * BB, a);
+    block_dot(a, b, cnt, base, acc);
   }
 
   float so = bf16_at(p.scaleOut, uint(g));

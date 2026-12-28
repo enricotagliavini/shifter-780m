@@ -18,6 +18,7 @@
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint CODEC = 4;
 layout(constant_id = 1) const uint OUT_FP16 = 0;
+layout(constant_id = 2) const uint FUSE_SWIGLU = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t w, a8, scaleOut, y, cnt, off, corr, tiles;
@@ -383,7 +384,19 @@ void main() {
       float vA = (tOk && okA) ? (float(cA) * sc + spA) * soA : 0.0;
       float vB = (tOk && okB) ? (float(cB) * sc + spB) * soB : 0.0;
       uint outRow = p.cnt != 0 ? rec : t0 + t;
-      if (OUT_FP16 == 0u) {
+      if (FUSE_SWIGLU != 0u) {
+        // Column-permutation SwiGLU epilogue (16-row interleaved gate/up):
+        // vA = gate[f], vB = up[f] where f = (n0 >> 1) + sgN * 16 + col.
+        float o = (tOk && okA && okB) ? (vA / (1.0 + exp(-vA))) * vB : 0.0;
+        uint outCol = (n0 >> 1) + sgN * 16u + col;
+        if (OUT_FP16 == 0u) {
+          if (tOk && okA && okB) F32(p.y + (uint64_t(outRow) * p.ldy + p.yCol + outCol) * 4u).v[0] = o;
+        } else {
+          float c0 = clamp(o, -65504.0, 65504.0), c1 = subgroupShuffleXor(c0, 1u);
+          if ((lane & 1u) == 0u && tOk && okA && okB)
+            U32(p.y + (uint64_t(outRow) * p.ldy + p.yCol + outCol) * 2u).v[0] = packHalf2x16(vec2(c0, c1));
+        }
+      } else if (OUT_FP16 == 0u) {
         if (tOk && okA) F32(p.y + (uint64_t(outRow) * p.ldy + p.yCol + n0 + nA) * 4u).v[0] = vA;
         if (tOk && okB) F32(p.y + (uint64_t(outRow) * p.ldy + p.yCol + n0 + nB) * 4u).v[0] = vB;
       } else {

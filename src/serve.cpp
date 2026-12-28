@@ -8,18 +8,26 @@
 //    "min_p":..,"presence_penalty":..,"repetition_penalty":..,"seed":..}  -> sampling for a request
 //   {"op":"next"[,"force_token":id]}  -> {"tok":id,"consumed":bool,"pos":..}
 //   {"op":"next_spec","max":N} -> {"toks":[...],"consumed":[...],"pos":..,"drafted":..,"accepted":..}
+//   {"op":"token_table","bytes_b64":[...],"special":[ids]} -> {"ok":true,"size":N}  (caps.tool_grammar)
+//   begin may carry "grammar":{"trigger":id,"think_open":id|null,"think_close":id|null,"in_think":bool,
+//    "tools":[{"name":..,"params":[..]|null,"required":[..]}]}: tool calls are then constrained to the
+//    chat template's Qwen XML form (tool_grammar.hpp) in every sampled, drafted and verified token.
 #include "serve.hpp"
 
+#include "prompt_lookup.hpp"
 #include "sampler.hpp"
+#include "tool_grammar.hpp"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -63,6 +71,34 @@ static std::vector<uint8_t> decode_b64(const std::string &in) {
   return out;
 }
 
+// The `grammar` of a begin request (see the protocol above).
+static GrammarSpec parse_grammar(const json &gj) {
+  auto token = [&](const char *key) -> std::optional<uint32_t> {
+    if (!gj.contains(key) || gj[key].is_null())
+      return std::nullopt;
+    return gj[key].get<uint32_t>();
+  };
+  GrammarSpec spec;
+  spec.trigger = gj.at("trigger").get<uint32_t>();
+  spec.thinkOpen = token("think_open");
+  spec.thinkClose = token("think_close");
+  spec.inThink = gj.value("in_think", false);
+  for (const auto &tj : gj.at("tools")) {
+    ToolSpec t;
+    t.name = tj.at("name").get<std::string>();
+    if (!tj.contains("params") || tj["params"].is_null()) {
+      t.anyParams = true;
+    } else {
+      t.params = tj["params"].get<std::vector<std::string>>();
+      const auto req = tj.value("required", std::vector<std::string>{});
+      for (const auto &name : t.params)
+        t.required.push_back(std::find(req.begin(), req.end(), name) != req.end());
+    }
+    spec.tools.push_back(std::move(t));
+  }
+  return spec;
+}
+
 static void reply(const json &j) {
   std::string s = j.dump();
   std::fwrite(s.data(), 1, s.size(), stdout);
@@ -76,9 +112,38 @@ int serve_stdio(Model &m) {
   SampleParams sp;
   std::unordered_set<uint32_t> stop, seen;
   std::optional<uint32_t> pendingTok;
+  TokenBytes tokenBytes;
+  // Prompt-lookup drafting (ENGINE_PROMPT_LOOKUP = max n-gram length). `hist` mirrors the KV
+  // positions; it is only trusted while its size equals m.position(). A wrong history costs
+  // acceptance, never correctness: drafts are verified.
+  PromptLookup hist;
+  std::unordered_map<uint32_t, std::vector<uint32_t>> histSlots;
+  if (const char *e = std::getenv("ENGINE_PROMPT_LOOKUP"); e && std::atoi(e) > 0) {
+    const char *mn = std::getenv("ENGINE_PROMPT_LOOKUP_MIN");
+    hist = PromptLookup(uint32_t(std::atoi(e)), mn && std::atoi(mn) > 0 ? uint32_t(std::atoi(mn)) : 2u);
+  }
+  const bool lookupOn = hist.enabled();
+  std::optional<ToolGrammar> grammar;   // the request's tool-call grammar (begin), if any
+  ToolGrammar::State gst;               // its state after the committed tokens
+  // The grammar's mask for the next token after state `st`; null when it allows everything.
+  auto allowAt = [&](const ToolGrammar::State &st) -> std::optional<Allow> {
+    if (!grammar || !ToolGrammar::active(st))
+      return std::nullopt;
+    auto mask = grammar->mask(st);
+    const bool narrow = mask.narrow();
+    return Allow{std::move(mask), narrow};
+  };
+  auto ptr = [](const std::optional<Allow> &a) -> const Allow * { return a ? &*a : nullptr; };
+  // The state after `tok` (a committed token: sampled under the mask, or forced).
+  auto after = [&](ToolGrammar::State st, uint32_t tok) {
+    if (grammar)
+      grammar->force(st, tok);
+    return st;
+  };
   reply({{"ready", true}, {"vocab", m.config().vocab}, {"capacity", m.capacity()},
          {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}, {"vision", m.vision_enabled()},
-         {"kv_row_bytes", m.kv_row_bytes()}, {"caps", {{"force_token", true}}}});
+         {"kv_row_bytes", m.kv_row_bytes()}, {"kv_pos_bytes", m.kv_bytes_per_position()},
+         {"caps", {{"force_token", true}, {"tool_grammar", true}}}});
   while (std::getline(std::cin, line)) {
     if (line.empty())
       continue;
@@ -88,28 +153,47 @@ int serve_stdio(Model &m) {
       if (op == "info") {
         reply({{"vocab", m.config().vocab}, {"capacity", m.capacity()},
                {"pos", m.position()}, {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()},
-               {"vision", m.vision_enabled()}, {"caps", {{"force_token", true}}}});
+               {"vision", m.vision_enabled()}, {"caps", {{"force_token", true}, {"tool_grammar", true}}}});
       } else if (op == "reset") {
         m.reset();
         pendingTok.reset();
+        hist.clear();
         reply({{"pos", m.position()}});
       } else if (op == "snapshot") {
         bool kv = r.value("kv", false);
         m.snapshot(r.value("slot", 0u), kv);
+        if (lookupOn) {
+          if (hist.size() == m.position())
+            histSlots[r.value("slot", 0u)] = hist.history();
+          else
+            histSlots.erase(r.value("slot", 0u));
+        }
         reply({{"ok", true}, {"pos", m.position()}, {"kv", kv}});
       } else if (op == "restore") {
         bool ok = m.restore(r.value("slot", 0u));
         pendingTok.reset();
+        if (lookupOn && ok) {
+          auto it = histSlots.find(r.value("slot", 0u));
+          if (it != histSlots.end() && it->second.size() == m.position())
+            hist.assign(it->second);
+          else
+            hist.clear();
+        }
         reply({{"ok", ok}, {"pos", m.position()}});
       } else if (op == "save_snapshot") {
         bool ok = m.save_snapshot(r.value("slot", 0u), r.at("path").get<std::string>());
         reply({{"ok", ok}});
       } else if (op == "load_snapshot") {
         bool ok = m.load_snapshot(r.value("slot", 0u), r.at("path").get<std::string>());
+        histSlots.erase(r.value("slot", 0u));
         reply({{"ok", ok}});
       } else if (op == "free_snapshot") {
         m.free_snapshot(r.value("slot", 0u));
+        histSlots.erase(r.value("slot", 0u));
         reply({{"ok", true}});
+      } else if (op == "trim_kv") {
+        uint32_t left = m.trim_kv(r.value("keep", 0u));
+        reply({{"ok", true}, {"committed", left}, {"allocated_bytes", m.gpu_allocated()}});
       } else if (op == "mem_info") {
         const auto &gi = m.gpu_info();
         reply({{"allocated_bytes", m.gpu_allocated()},
@@ -159,6 +243,9 @@ int serve_stdio(Model &m) {
         } else {
           m.prefill(ids);
         }
+        if (lookupOn)
+          for (uint32_t t : ids)
+            hist.append(t);
         double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (auto tm = m.last_timing(); !tm.empty()) {
           std::fprintf(stderr, "feed %zu tokens @%u: %.1f ms wall\n", ids.size(),
@@ -185,7 +272,40 @@ int serve_stdio(Model &m) {
             stop.insert(t.get<uint32_t>());
         seen.clear();
         pendingTok.reset();
+        grammar.reset();
+        if (r.contains("grammar") && !r["grammar"].is_null()) {
+          grammar.emplace(tokenBytes, parse_grammar(r["grammar"]));
+          gst = grammar->start();
+        }
         reply({{"ok", true}});
+      } else if (op == "token_table") {
+        // A table this worker cannot take leaves the previous one in place; the server then goes on
+        // without the tool-call grammar (the reply's "token table:" marks it as a request error).
+        std::vector<std::string> bytes;
+        std::vector<bool> special;
+        try {
+          auto b64 = r.at("bytes_b64").get<std::vector<std::string>>();
+          if (b64.size() != m.config().vocab)
+            throw std::runtime_error("size " + std::to_string(b64.size()) + " is not the vocabulary size " +
+                                     std::to_string(m.config().vocab));
+          bytes.reserve(b64.size());
+          for (const auto &e : b64) {
+            auto raw = decode_b64(e);
+            bytes.emplace_back(raw.begin(), raw.end());
+          }
+          special.assign(bytes.size(), false);
+          for (const auto &t : r.at("special")) {
+            const auto id = t.get<uint32_t>();
+            if (id >= special.size())
+              throw std::runtime_error("special id " + std::to_string(id) + " out of range");
+            special[id] = true;
+          }
+        } catch (const std::exception &e) {
+          throw std::runtime_error(std::string("token table: ") + e.what());
+        }
+        grammar.reset();
+        tokenBytes.set(std::move(bytes), std::move(special));
+        reply({{"ok", true}, {"size", tokenBytes.size()}});
       } else if (op == "next") {
         const auto &logits = m.current_logits();
         if (logits.empty())
@@ -218,13 +338,17 @@ int serve_stdio(Model &m) {
           tok = *pendingTok;
           pendingTok.reset();
         } else {
-          tok = sample(logits, sp, rng, seen);
+          auto allow = allowAt(gst);
+          tok = sample(logits, sp, rng, seen, ptr(allow));
         }
         seen.insert(tok);
         bool consumed = false;
         if (!stop.count(tok) && m.position() < m.capacity()) {
           m.step(tok);
           consumed = true;
+          if (lookupOn)
+            hist.append(tok);
+          gst = after(gst, tok);
         }
         reply({{"tok", tok}, {"consumed", consumed}, {"pos", m.position()}});
       } else if (op == "next_spec") {
@@ -242,9 +366,12 @@ int serve_stdio(Model &m) {
           tok0 = *pendingTok;
           pendingTok.reset();
         } else {
-          tok0 = sample(logits, sp, rng, seen);
+          auto allow = allowAt(gst);
+          tok0 = sample(logits, sp, rng, seen, ptr(allow));
         }
         seen.insert(tok0);
+        // Grammar state along the round: stAfter[i] follows batch[0..i].
+        std::vector<ToolGrammar::State> stAfter{after(gst, tok0)};
         if (stop.count(tok0) || m.position() >= m.capacity()) {
           reply({{"toks", {tok0}}, {"consumed", {false}},
                  {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}});
@@ -254,8 +381,15 @@ int serve_stdio(Model &m) {
         uint32_t K = 0;
         if (m.spec_k() > 0 && m.position() > 0 && maxNew > 1 && remCap > 1)
           K = std::min({m.spec_k(), m.max_verify() - 1, maxNew - 1, remCap - 1});
-        if (K == 0) {
+        // Lookup drafting needs no MTP head; it only needs a history that mirrors the KV.
+        uint32_t lookK = 0;
+        if (lookupOn && m.position() > 0 && hist.size() == m.position() && maxNew > 1 && remCap > 1)
+          lookK = std::min({m.max_verify() - 1, maxNew - 1, remCap - 1});
+        if (K == 0 && lookK == 0) {
           m.step(tok0);
+          if (lookupOn)
+            hist.append(tok0);
+          gst = stAfter[0];
           reply({{"toks", {tok0}}, {"consumed", {true}},
                  {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}});
           continue;
@@ -275,9 +409,31 @@ int serve_stdio(Model &m) {
         const auto specConf = spec_conf_thresholds();
         const bool useConf = specConf[0] > 0.f || specConf[1] > 0.f || specConf[2] > 0.f;
         float cumConf = 1.0f;
-        if (m.dspark_enabled()) {
+        bool lookedUp = false;   // no MTP pass ran, so the commit must write the MTP KV row of tok0 too
+        if (lookK > 0) {
+          for (uint32_t dtok : hist.propose(tok0, lookK)) {
+            ToolGrammar::State next = stAfter.back();
+            if (grammar && !grammar->advance(next, dtok))
+              break;
+            stAfter.push_back(std::move(next));
+            SparseDist q;
+            q.items.emplace_back(dtok, 1.0);
+            draftDists.push_back(std::move(q));
+            batch.push_back(dtok);
+            draftSeen.insert(dtok);
+            if (stop.count(dtok)) break;
+          }
+          lookedUp = batch.size() > 1;
+        }
+        if (lookedUp) {
+        } else if (K == 0) {
+        } else if (m.dspark_enabled()) {
           auto props = m.dspark_draft_block(tok0, K);
           for (uint32_t dtok : props) {
+            ToolGrammar::State next = stAfter.back();
+            if (grammar && !grammar->advance(next, dtok))
+              break;   // a draft the grammar refuses would be rejected anyway: stop drafting here
+            stAfter.push_back(std::move(next));
             SparseDist q;
             q.items.emplace_back(dtok, 1.0);
             draftDists.push_back(std::move(q));
@@ -295,6 +451,10 @@ int serve_stdio(Model &m) {
               float dropThr = (d == 0) ? specConf[2] : specConf[1];
               if (dropThr > 0.f && cumConf < dropThr) break;
             }
+            ToolGrammar::State next = stAfter.back();
+            if (grammar && !grammar->advance(next, dtok))
+              break;
+            stAfter.push_back(std::move(next));
             SparseDist q;
             q.items.emplace_back(dtok, 1.0);
             draftDists.push_back(std::move(q));
@@ -313,8 +473,12 @@ int serve_stdio(Model &m) {
               if (dropThr > 0.f && cumConf < dropThr)
                 break;
             }
-            auto q = sample_dist(dl, idMap, sp, draftSeen);
+            auto allowD = allowAt(stAfter.back());
+            auto q = sample_dist(dl, idMap, sp, draftSeen, ptr(allowD));
+            if (q.items.empty())
+              break;   // nothing in the draft shortlist fits the grammar
             uint32_t dtok = draw_dist(q, rng);
+            stAfter.push_back(after(stAfter.back(), dtok));
             draftDists.push_back(std::move(q));
             batch.push_back(dtok);
             draftSeen.insert(dtok);
@@ -328,6 +492,9 @@ int serve_stdio(Model &m) {
         const uint32_t drafted = uint32_t(batch.size() - 1);
         if (drafted == 0) {
           m.step(tok0);
+          if (lookupOn)
+            hist.append(tok0);
+          gst = stAfter[0];
           reply({{"toks", {tok0}}, {"consumed", {true}},
                  {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}});
           continue;
@@ -343,13 +510,18 @@ int serve_stdio(Model &m) {
         bool done = false;
 
         for (uint32_t d = 0; d < drafted; ++d) {
-          auto p = sample_dist(tlogits[d], {}, sp, seen);
+          // The target distribution under the grammar at this point: a refused draft is rejected and the
+          // correction is drawn from allowed tokens only, so the round stays lossless w.r.t. the masked model.
+          auto allowV = allowAt(stAfter[d]);
+          auto p = sample_dist(tlogits[d], {}, sp, seen, ptr(allowV));
+          if (p.items.empty())
+            p = sample_dist(tlogits[d], {}, sp, seen);
           uint32_t corr = 0;
           bool ok = verify_sample(batch[d + 1], draftDists[d], p, rng, corr);
           uint32_t emit = ok ? batch[d + 1] : corr;
           seen.insert(emit);
           if (stop.count(emit)) {
-            m.verify_commit(batch, keep, tlogits[keep - 1], true);
+            m.verify_commit(batch, keep, tlogits[keep - 1], !lookedUp);
             outToks.push_back(emit);
             outConsumed.push_back(false);
             done = true;
@@ -361,15 +533,18 @@ int serve_stdio(Model &m) {
             outToks.push_back(emit);
             outConsumed.push_back(true);
           } else {
-            m.verify_commit(batch, keep, tlogits[keep - 1], true);
+            m.ple_prefetch_after_commit(batch, keep, emit);
+            m.verify_commit(batch, keep, tlogits[keep - 1], !lookedUp);
             pendingTok = emit;
             done = true;
             break;
           }
         }
         if (!done) {
-          m.verify_commit(batch, keep, tlogits[keep - 1], true);
-          uint32_t bonus = sample(tlogits[keep - 1], sp, rng, seen);
+          auto allowB = allowAt(stAfter[keep - 1]);
+          uint32_t bonus = sample(tlogits[keep - 1], sp, rng, seen, ptr(allowB)); // before the commit (no rng use there)
+          m.ple_prefetch_after_commit(batch, keep, bonus);
+          m.verify_commit(batch, keep, tlogits[keep - 1], !lookedUp);
           seen.insert(bonus);
           if (stop.count(bonus) && outToks.size() < maxNew) {
             outToks.push_back(bonus);
@@ -378,12 +553,18 @@ int serve_stdio(Model &m) {
             pendingTok = bonus;
           }
         }
+        gst = stAfter[keep - 1];   // the committed tokens: tok0 and the accepted drafts
+        if (lookupOn)
+          for (uint32_t i = 0; i < keep; ++i)
+            hist.append(batch[i]);
         reply({{"toks", outToks}, {"consumed", outConsumed},
-               {"pos", m.position()}, {"drafted", drafted}, {"accepted", accepted}});
+               {"pos", m.position()}, {"drafted", drafted}, {"accepted", accepted},
+               {"lookup", lookedUp ? 1 : 0}});
       } else {
         reply({{"error", "unknown op " + op}});
       }
     } catch (const std::exception &e) {
+      hist.clear();   // a failed op may have moved the KV position
       reply({{"error", e.what()}});
     }
   }

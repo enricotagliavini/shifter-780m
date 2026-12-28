@@ -8,7 +8,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import serve
+import shifter_serve.prompt
 
 
 def _fake_gguf(pre=None, arch=None):
@@ -43,7 +43,7 @@ def _fake_gguf(pre=None, arch=None):
 class TestGgufTokenizerFallback(unittest.TestCase):
     def _load(self, g):
         with tempfile.TemporaryDirectory() as td:
-            return serve._load_tokenizer(g, os.path.join(td, "model.gguf"))
+            return shifter_serve.prompt._load_tokenizer(g, os.path.join(td, "model.gguf"))
 
     def test_inkling2_splits_4_digit_numbers_3_plus_1(self):
         tk = self._load(_fake_gguf(pre="inkling2"))

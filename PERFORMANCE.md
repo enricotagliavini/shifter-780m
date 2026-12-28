@@ -1,5 +1,8 @@
 # Performance (Radeon 780M, Ryzen 7 8745HS, RADV, current numbers only)
 
+For driver checks, long contexts and reproducible A/B tests, see the
+[Radeon 780M profiling guide](docs/radeon-780m.md).
+
 Same machine, same model. Baseline: llama.cpp Vulkan build (`llama-bench -ngl 99 -fa 1`)
 with unsloth `Qwen3.6-35B-A3B-UD-Q4_K_M` (20.6 GiB), `-p 1000,4000,8000` and
 decode `-n 128` (`-d 8000` for the long context). shifter-780m: `build/engine --prefill`
@@ -8,9 +11,9 @@ Measured 2026-12-02 (decode numbers vary by ~3% with desktop load).
 
 | | llama.cpp Q4_K_M | shifter-780m SQ4 | vs. llama.cpp |
 |---|---:|---:|---:|
-| prefill 1,000 tokens | 435 tok/s | **1,002 tok/s** (`1.00 s`) | **2.30×** |
-| prefill 4,000 tokens | 427 tok/s | **1,205 tok/s** (`3.32 s`) | **2.82×** |
-| prefill 8,000 tokens | 342 tok/s | **1,168 tok/s** (`6.85 s`) | **3.42×** |
+| prefill 1,000 tokens | 435 tok/s | **1,030 tok/s** (`0.97 s`) | **2.37×** |
+| prefill 4,000 tokens | 427 tok/s | **1,260 tok/s** (`3.18 s`) | **2.95×** |
+| prefill 8,000 tokens | 342 tok/s | **1,218 tok/s** (`6.57 s`) | **3.56×** |
 | decode, short context (1-tok) | 24.6 tok/s | **27.4 tok/s** (`36.4 ms`) | **1.11×** |
 | decode, 8,000-token context (1-tok) | 20.1 tok/s | **25.8 tok/s** (`38.8 ms`) | **1.28×** |
 | decode + MTP (`K=3`, 65K shortlist), coding / 1K | 24.6 tok/s | **49.7 – 54.9 tok/s** | **2.02 – 2.23×** |
@@ -58,6 +61,7 @@ Key RDNA3 (gfx1103) optimizations landed on 2026-12-02:
 - **GDN linear attention:** Chunkwise `B=32` parallel FP16 WMMA recurrence (`gdn_rec_b.comp`: 16 waves, 0 spills, VGPR-resident FP32 state, exact FP32 forward substitution in `Sh` preserving LDS-resident `K` with zero global reload, fused RMSNorm+SiLU), barrier-free `F4`/`V2U` parallel `gdn_conv_b.comp` / `gdn_conv.comp`, and zero-spill fused decode/verify `gdn_rec.comp` / `gdn_rec_s.comp` (pre-offset state pointers cutting VGPRs from `136–142` with spills down to `80–82` with `0 B` scratch).
 - **Transposed Flash & decode/verify attention:** Zero-spill 8-wave transposed `BN=64` Flash Attention (`attn_fa.comp`, computing `S^T = K @ Q^T` and `O^T = V^T @ P^T` with shared `KV` LDS, zero manual `V` transpose, 100% in-register online softmax & `O *= alpha` rescale skip, branchless interior fast path, `7.29–7.84 TFLOPS` useful), coalesced 128-bit `H8` `attn_dec.comp`, and two-phase barrier-free wave-split FP16 WMMA `attn_dec_b.comp` (`1,332` insts vs `6,250` scalar, `0` spills, `<= 32 KB` LDS / `8–12` waves/SIMD across `BT=2..5`, `3–4×` faster `1K–16K` at up to `47.8–57.2 GB/s`).
 - **Parallel speculative rollback & lossless early-exit:** `verify_commit` fans all 30 independent GDN rollback layers across disjoint `R("conv")` slots (60 serial barriers -> 2, `3.9 -> 2.9–3.2 ms`), paired with lossless cumulative-confidence adaptive MTP drafting in both CLI (`main.cpp`) and server (`serve.cpp`).
+- **Column-permutation SwiGLU epilogue fusion (2026-12-26):** Interleaving routed `moe.experts.0.gate` rows in 16-row blocks via an in-place GPU compute shader (`permute_gu.comp`, zero scratch VRAM, `~0.34 s` on Qwen4 `SHI4`, `ENGINE_NO_FUSE_SWIGLU=1` disables) lets prefill `gemm_sq128.comp` / `gemm.comp` compute `silu(gate) * up` in registers and halve `gu` writes + `moe.quant2` reads (`quant_h_512` instead of `quant_swiglu_h_512`), cutting `moe.quant2` by **`-28.2%`** (`55.1 → 39.5 ms` @ 4K on Qwen3.6 `SQ4`, `56.1 → 40.7 ms` on Qwen4 `SHI4`) and `moe.gateup` by `-2.2%` on `SQ4` (`4K`: `1,206–1,216 → 1,216–1,234 tok/s`, `8K`: `1,168 → 1,197 tok/s`), with decode/verify handled via `quant_swiglu_p_512`.
 - **Vulkan runtime polish:** On-demand sparse virtual paged KV cache (`VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT`, saving `~2.75 GiB` at 128K and unlocking 256K virtual context), persistent disk `VkPipelineCache` (`~/.cache/shifter-780m/pipeline.cache`), and optional `VK_KHR_pipeline_executable_properties` VGPR/LDS/spill/ISA diagnostics (`SHIFTER_DUMP_STATS=1`, `SHIFTER_DUMP_ISA=<name>`).
 
 Accuracy gates (all current):

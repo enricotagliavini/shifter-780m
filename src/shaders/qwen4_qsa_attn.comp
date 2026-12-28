@@ -18,8 +18,8 @@
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint DECODE_SPLIT = 1;
 layout(constant_id = 1) const uint OUT_FP16 = 0;
-layout(constant_id = 2) const uint KVQ8 = 0; // 1 = Q8 KV rows (see common.glsl)
-const uint KVROW = KVQ8 != 0u ? KVQ8_ROW : 512u;
+layout(constant_id = 2) const uint KVFMT = 0; // 0 = FP16, 1 = Q8, 2 = Q4
+const uint KVROW = KVFMT == 1u ? KVQ8_ROW : KVFMT == 2u ? KVQ4_ROW : 512u;
 
 layout(push_constant, scalar) uniform P {
   uint64_t q, kcache, vcache, selPools, partOrOut, gate;
@@ -70,8 +70,8 @@ void main() {
       uint cIdx = tid >> 6;          // 0..3
       uint d4 = (tid & 63u) << 2;    // 0, 4, ..., 252
       uint64_t cellOff = uint64_t(cell0 + cIdx) * KVROW;
-      uvec2 kp = KVQ8 != 0u ? kvq8_ld4(kBase + cellOff, tid & 63u) : V2U(kBase + cellOff).v[tid & 63u];
-      uvec2 vp = KVQ8 != 0u ? kvq8_ld4(vBase + cellOff, tid & 63u) : V2U(vBase + cellOff).v[tid & 63u];
+      uvec2 kp = kv_ld4(kBase + cellOff, tid & 63u, KVFMT);
+      uvec2 vp = kv_ld4(vBase + cellOff, tid & 63u, KVFMT);
       vec2 k01 = unpackHalf2x16(kp.x), k23 = unpackHalf2x16(kp.y);
       vec2 v01 = unpackHalf2x16(vp.x), v23 = unpackHalf2x16(vp.y);
       sK[cIdx][d4 + 0u] = float16_t(k01.x); sK[cIdx][d4 + 1u] = float16_t(k01.y);
@@ -106,8 +106,8 @@ void main() {
     uint d4 = (tid & 63u) << 2;
     if (cIdx < tail) {
       uint64_t cellOff = uint64_t(cell0 + cIdx) * KVROW;
-      uvec2 kp = KVQ8 != 0u ? kvq8_ld4(kBase + cellOff, tid & 63u) : V2U(kBase + cellOff).v[tid & 63u];
-      uvec2 vp = KVQ8 != 0u ? kvq8_ld4(vBase + cellOff, tid & 63u) : V2U(vBase + cellOff).v[tid & 63u];
+      uvec2 kp = kv_ld4(kBase + cellOff, tid & 63u, KVFMT);
+      uvec2 vp = kv_ld4(vBase + cellOff, tid & 63u, KVFMT);
       vec2 k01 = unpackHalf2x16(kp.x), k23 = unpackHalf2x16(kp.y);
       vec2 v01 = unpackHalf2x16(vp.x), v23 = unpackHalf2x16(vp.y);
       sK[cIdx][d4 + 0u] = float16_t(k01.x); sK[cIdx][d4 + 1u] = float16_t(k01.y);

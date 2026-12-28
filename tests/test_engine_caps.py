@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import serve
+import shifter_serve.engine as serve_engine
 
 
 class TestEngineCaps(unittest.TestCase):
@@ -17,12 +17,12 @@ class TestEngineCaps(unittest.TestCase):
         self.model = f.name
         self.addCleanup(os.unlink, f.name)
 
-    def start(self, hello):
+    def start(self, hello, **kwargs):
         """Build an Engine against a fake worker that answers with `hello`."""
         self.proc = mock.Mock()
-        with mock.patch.object(serve.subprocess, "Popen", return_value=self.proc), \
-                mock.patch.object(serve.Engine, "read", return_value=hello):
-            return serve.Engine(self.model, 128, "build/engine")
+        with mock.patch.object(serve_engine.subprocess, "Popen", return_value=self.proc), \
+                mock.patch.object(serve_engine.Engine, "read", return_value=hello):
+            return serve_engine.Engine(self.model, 128, "build/engine", **kwargs)
 
     @staticmethod
     def hello(**extra):
@@ -48,7 +48,13 @@ class TestEngineCaps(unittest.TestCase):
         engine = self.start(self.hello(caps={"force_token": True}))
         self.assertEqual(engine.capacity, 128)
         self.assertEqual(engine.spec_k, 3)
+        self.assertNotIn("--device", engine.cmd)
         self.proc.kill.assert_not_called()
+
+    def test_device_is_forwarded_to_worker(self):
+        engine = self.start(self.hello(caps={"force_token": True}), device="Radeon")
+        device_arg = engine.cmd.index("--device")
+        self.assertEqual(engine.cmd[device_arg + 1], "Radeon")
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@
 // state and last-token logits of the same tokens fed one at a time with
 // step(), up to floating-point summation order.
 #include "model.hpp"
+#include "fa_slice.hpp"
 
 #include <cstdlib>
 #include <algorithm>
@@ -32,12 +33,6 @@ struct H512Push { uint64_t x, signs, y; uint32_t K; };
 struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos, ind, tiles; uint32_t T, K, E, gxGu, gxDn, tm; };
 struct CombineMoePush { uint64_t x, yd, ys, wts, pos; uint32_t n, K; };
 struct ConvBPush { uint64_t x, w, ring, y, ringOut; uint32_t C, qkHeads, dk, T, xStride; float eps; };
-struct FaPush {
-  uint64_t qh, kcache, vcache, gate, out;
-  uint32_t nh, nkv, pos0, capacity, T, gateStride;
-  uint64_t part = 0;    // split-K partials (attn_fa_s)
-  uint32_t kbPer = 0, pad = 0;
-};
 struct FaMergePush { uint64_t part, gate, out; uint32_t splits, T, nh, gateStride; };
 struct Bf16BPush { uint64_t w, x, y; uint32_t K, rows, T; };
 struct LogprobPush { uint64_t logits, out; uint32_t n, target, slot; };
@@ -53,7 +48,6 @@ std::string T(uint32_t i) { return "text.layers." + std::to_string(i) + "."; }
 void Model::alloc_batch() {
   const auto &c = ck_.config();
   const uint64_t B = opt_.chunk, H = c.hidden, E = c.topK, F = c.expertFf;
-  const uint32_t maxChunks = (opt_.capacity + 255) / 256;
   uint64_t at = 0;
   auto region = [&](const char *name, uint64_t bytes) {
     boff_[name] = at;
@@ -73,8 +67,10 @@ void Model::alloc_batch() {
   region("gdn_o", B * 4096 * 4);
   region("gated", B * 4096 * 4);
   region("q", B * c.heads * 256 * 4);
-  region("qh", B * c.heads * 256 * 2);
-  region("part", uint64_t(AttnGroup) * c.heads * maxChunks * 258 * 4);
+  // WMMA loads a whole 16-query group even when the last group has
+  // fewer valid rows. Pad before the adjacent split-K scratch buffer.
+  region("qh", ((uint64_t(B) + 15) & ~uint64_t(15)) * c.heads * 256 * 2);
+  region("part", uint64_t(PartMaxTokens) * c.heads * 258 * 4);
   region("attn_o", B * c.heads * 256 * 4);
   region("tmp", B * H * 4);
   region("rlog", B * (c.experts + 1) * 4);
@@ -247,7 +243,7 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
     for (uint32_t j = 0; j < i; ++j)
       a += c.fullAttention[j];
     uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
-    uint64_t kc = kv_.address + uint64_t(a) * 2 * kvBytes, vc = kc + kvBytes;
+    uint64_t kc = kv_layer_address(a), vc = kc + kvBytes;
     const uint32_t QW = (2 * c.heads + 2 * c.kvHeads) * 256; // 9216 projection rows
     batch_proj(p + "attention.query", "xn", Tn, "big", QW);
     gpu_.barrier();
@@ -286,7 +282,22 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
         FaMergePush mg{R("part"), gate, R("attn_o"), splits, Tn, c.heads, QW};
         gpu_.dispatch(pipe_["attn_fa_merge_h"], mg, Tn, c.heads);
       } else {
-        gpu_.dispatch(pipe_["attn_fa_h"], fa, (Tn + 15) / 16, c.kvHeads);
+        // A long, unsplit attention dispatch can trip the queue watchdog.
+        // Keep the GEMM chunk and all keys intact. Split only independent
+        // query rows and bound each slice in a separate submission.
+        const uint32_t step = fa_slice_step(fa, std::getenv("QWEN36_FA_SLICE"));
+        for (uint32_t t = 0; t < Tn; t += step) {
+          if (step < Tn) {
+            stamp(t ? "attn.core" : "attn.prep");
+            gpu_.submit_wait();
+            collect_timing();
+            gpu_.begin();
+            stamp("start");
+            gpu_.barrier();
+          }
+          const auto tile = fa_query_tile(fa, t, step);
+          gpu_.dispatch(pipe_["attn_fa_h"], tile, (tile.T + 15) / 16, c.kvHeads);
+        }
       }
       gpu_.barrier();
     }
@@ -356,11 +367,11 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
   stamp("router");
 
   const bool fp16Moe = !a4g && !a4d && sdFast;
-  auto gemmName = [&](const sq::Weight &w, bool fp16Out) {
+  auto gemmName = [&](const sq::Weight &w, bool fp16Out, bool fuseSwiglu = false) {
     std::string cd = std::to_string(w.codec == sq::Codec::SHI4P ? 14 : sq::codec_bits(w.codec));
     if (moeTm == 128u)
-      return (fp16Out ? "gemm128_h_" : "gemm128_") + cd;
-    return "gemm" + cd + (fp16Out ? "_32_h" : "_32");
+      return (fuseSwiglu ? "gemm128_hs_" : (fp16Out ? "gemm128_h_" : "gemm128_")) + cd;
+    return "gemm" + cd + (fuseSwiglu ? "_32_hs" : (fp16Out ? "_32_h" : "_32"));
   };
   auto corrOf = [&](const sq::Weight &w) { return w.codec == sq::Codec::SHI4P ? addr(w.corrections) : 0; };
   auto dispatchSharedI8 = [&](const sq::Weight &w, uint64_t dst, uint32_t ldy, bool outFp16 = false) {
@@ -377,6 +388,7 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
                       (Tn + 63) / 64, 1);
     }
   };
+  const bool fuseGuSwiglu = fp16Moe && permGateUp_;
   if (a4g && !opt_.a4hsa) {
     vk_a4_experts(gw, "xn", H, true, Tn, "gu");
   } else if (a4g) {
@@ -390,8 +402,8 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
     gpu_.barrier();
     stamp("moe.quant1");
     GemmPush gu{addr(gw.core), R("rece"), addr(gw.outputScale), R("gu"), R("cnt"), R("off"), corrOf(gw), R("tiles"),
-                H, 2 * F, 2 * F, 0, Tn, 2 * F, 0};
-    gpu_.dispatch_indirect(pipe_[gemmName(gw, fp16Moe)], gu, batch_, boff_["ind"]);
+                H, 2 * F, 2 * F, 0, Tn, fuseGuSwiglu ? F : 2 * F, 0};
+    gpu_.dispatch_indirect(pipe_[gemmName(gw, fp16Moe, fuseGuSwiglu)], gu, batch_, boff_["ind"]);
   }
   if (sgFast)
     dispatchSharedI8(sgw, R("gus"), 2 * F, fp16Moe);
@@ -402,8 +414,10 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
   if (!a4d && sdFast) {
     // Fused SwiGLU + quant for both routed experts (FP16 gu when fp16Moe) and shared expert.
     QuantPush q2{R("gu"), addr(dw.signs), addr(dw.inputScale), R("rexp"), scale_map(dw), 0,
-                 R("rece"), F, 2 * F, 0, 0, Rec};
-    gpu_.dispatch(fp16Moe ? pipe_["quant_swiglu_h_512"] : quant_pipe(F, true), q2, Tn * E);
+                 R("rece"), F, fuseGuSwiglu ? F : 2 * F, 0, 0, Rec};
+    gpu_.dispatch(fuseGuSwiglu ? pipe_["quant_h_512"]
+                               : (fp16Moe ? pipe_["quant_swiglu_h_512"] : quant_pipe(F, true)),
+                  q2, Tn * E);
     QuantPush sq2{R("gus"), sdw.rotated ? addr(sdw.signs) : 0, addr(sdw.inputScale), 0, 0, 0,
                   R("recd"), uint32_t(sdw.k), 2 * F, sdw.segments[0].scaleIndex, 0, Rec};
     gpu_.dispatch(quant_pipe(uint32_t(sdw.k), true, fp16Moe), sq2, Tn);
@@ -486,7 +500,7 @@ void Model::record_mtp_kv_batch(uint64_t embAddr, uint64_t hidAddr, uint32_t Tn,
   batch_linear("mtp.layers.0.attention.query", R("xn"), Tn, R("big"), QW);
   gpu_.barrier();
   uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
-  uint64_t kc = kv_.address + uint64_t(mtpKvLayer_) * 2 * kvBytes, vc = kc + kvBytes;
+  uint64_t kc = kv_layer_address(mtpKvLayer_), vc = kc + kvBytes;
   PrepPush pp{R("big"), addr(ck_.param_tensor("mtp/layers/0/attention/query_norm")),
               addr(ck_.param_tensor("mtp/layers/0/attention/key_norm")), R("q"), kc, vc, 0,
               c.heads, c.kvHeads, mtpPos0, opt_.capacity, c.rotaryDim, QW, c.eps, c.ropeTheta};
@@ -508,7 +522,7 @@ uint32_t Model::fa_splits(uint32_t Tn, uint32_t pos0, uint32_t &kbPer) const {
   const uint32_t nkb = (pos0 + Tn - 1) / 64 + 1;
   if (base >= target)
     return 1;
-  const uint64_t partFloats = uint64_t(AttnGroup) * c.heads * ((opt_.capacity + 255) / 256) * 258;
+  const uint64_t partFloats = uint64_t(PartMaxTokens) * c.heads * 258;
   uint32_t s = std::min<uint64_t>({(target + base - 1) / base, nkb / 8,
                                    partFloats / (uint64_t(Tn) * c.heads * 258)});
   if (s < 2)

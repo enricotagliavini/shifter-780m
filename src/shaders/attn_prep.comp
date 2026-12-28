@@ -2,11 +2,12 @@
 // Full-attention layer prep for token t (gl_WorkGroupID.y) at position pos0 + t. Workgroup per head:
 // heads [0, nh) are query heads, [nh, nh+nkv) key heads, [nh+nkv, nh+2nkv)
 // value heads. q/k: RMSNorm (w+1) over 256, NEOX RoPE on the first rot dims.
-// k/v are stored as FP16 into the cache at [kvHead][pos][256] (or as Q8 rows when KVQ8 = 1).
+// k/v are stored as FP16, Q8, or Q4 rows at [kvHead][pos][256] (see KVFMT).
 // Input layout (projection rows): q [0,4096) k [4096,4608) gate [4608,8704) v [8704,9216).
 #extension GL_KHR_shader_subgroup_clustered : require
 #include "common.glsl"
-layout(constant_id = 0) const uint KVQ8 = 0; // 1 = Q8 KV rows (see common.glsl)
+layout(constant_id = 0) const uint KVFMT = 0; // 0 = FP16, 1 = Q8, 2 = Q4
+const uint KVROW = KVFMT == 1u ? KVQ8_ROW : KVFMT == 2u ? KVQ4_ROW : 512u;
 
 // Quantize one KV row element per thread (all 256 threads of the workgroup call this together).
 void kvq8_store(uint64_t row, uint d, float a) {
@@ -15,6 +16,22 @@ void kvq8_store(uint64_t row, uint d, float a) {
   int c = m > 0.0 ? int(clamp(round(a / m * 127.0), -127.0, 127.0)) : 0;
   I8(row + d).v[0] = int8_t(c);
   if ((d & 31u) == 0u) F16(row + 256u + uint64_t(d >> 5u) * 2u).v[0] = mh;
+}
+void kvq4_store(uint64_t row, uint d, float a) {
+  float16_t mh = float16_t(subgroupClusteredMax(abs(a), 32u));
+  float m = float(mh);
+  int c = m > 0.0 ? int(clamp(round(a / m * 7.0), -7.0, 7.0)) : 0;
+  // Shuffle unconditionally: subgroup shuffle instructions must be uniform.
+  float a1 = subgroupShuffleXor(a, 1u);
+  int c1 = m > 0.0 ? int(clamp(round(a1 / m * 7.0), -7.0, 7.0)) : 0;
+  if ((d & 1u) == 0u)
+    U8(row + uint64_t(d >> 1u)).v[0] = uint8_t((uint(c) & 0xfu) | ((uint(c1) & 0xfu) << 4u));
+  if ((d & 31u) == 0u) F16(row + 128u + uint64_t(d >> 5u) * 2u).v[0] = mh;
+}
+void kv_store(uint64_t row, uint d, float a) {
+  if (KVFMT == 2u) kvq4_store(row, d, a);
+  else if (KVFMT == 1u) kvq8_store(row, d, a);
+  else F16(row + uint64_t(d) * 2u).v[0] = float16_t(a);
 }
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
@@ -34,8 +51,7 @@ void main() {
   uint qOff = 0, kOff = p.nh * 256, vOff = kOff + p.nkv * 256 + p.nh * 256;
   if (h >= p.nh + p.nkv) {
     uint vh = h - p.nh - p.nkv;
-    if (KVQ8 != 0u) kvq8_store(p.vcache + (uint64_t(vh) * p.capacity + pos) * KVQ8_ROW, d, x.v[vOff + vh * 256 + d]);
-    else F16(p.vcache + (uint64_t(vh) * p.capacity + pos) * 512).v[d] = float16_t(x.v[vOff + vh * 256 + d]);
+    kv_store(p.vcache + (uint64_t(vh) * p.capacity + pos) * KVROW, d, x.v[vOff + vh * 256 + d]);
     return;
   }
   bool isQ = h < p.nh;
@@ -62,6 +78,5 @@ void main() {
     F32(p.q + uint64_t(t) * p.nh * 256 * 4).v[h * 256 + d] = a;
     if (p.qh != 0) F16(p.qh + (uint64_t(t) * p.nh * 256 + h * 256 + d) * 2).v[0] = float16_t(a);
   }
-  else if (KVQ8 != 0u) kvq8_store(p.kcache + (uint64_t(h - p.nh) * p.capacity + pos) * KVQ8_ROW, d, a);
-  else F16(p.kcache + (uint64_t(h - p.nh) * p.capacity + pos) * 512).v[d] = float16_t(a);
+  else kv_store(p.kcache + (uint64_t(h - p.nh) * p.capacity + pos) * KVROW, d, a);
 }

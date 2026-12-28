@@ -1,0 +1,44 @@
+#version 460
+// In-place 16-row interleaved gate/up permutation (§4.2) directly on GPU arenas.
+// Preserves pread() upload_stage_fd fast path and needs zero scratch VRAM.
+// For each expert e and each 16-byte chunk inside a 16-row block:
+//   dst block d receives original block:
+//     (d & 1) == 0 ? (d >> 1) : (nBlks + (d >> 1))
+// Requires blkBytes % 16 == 0 and nBlks <= 32 (expertFf <= 512).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t base;
+  uint nExp, nBlks, blkBytes;
+} p;
+
+void main() {
+  uint e = gl_WorkGroupID.y;
+  uint off16 = gl_GlobalInvocationID.x;
+  uint chunks = p.blkBytes >> 4;
+  if (e >= p.nExp || off16 >= chunks) return;
+
+  uint totalB = 2u * p.nBlks;
+  uint64_t expBase = p.base + uint64_t(e) * uint64_t(totalB) * uint64_t(p.blkBytes);
+  uint64_t colOff = uint64_t(off16) * 16ul;
+
+  uint vis0 = 0u, vis1 = 0u;
+  for (uint s = 0u; s < totalB; ++s) {
+    uint bit = (s < 32u) ? (vis0 & (1u << s)) : (vis1 & (1u << (s - 32u)));
+    if (bit != 0u) continue;
+    uint cur = s;
+    uvec4 saved = V4U(expBase + uint64_t(s) * uint64_t(p.blkBytes) + colOff).v[0];
+    while (true) {
+      if (cur < 32u) vis0 |= (1u << cur); else vis1 |= (1u << (cur - 32u));
+      uint src = ((cur & 1u) == 0u) ? (cur >> 1) : (p.nBlks + (cur >> 1));
+      if (src == s) {
+        V4U(expBase + uint64_t(cur) * uint64_t(p.blkBytes) + colOff).v[0] = saved;
+        break;
+      }
+      V4U(expBase + uint64_t(cur) * uint64_t(p.blkBytes) + colOff).v[0] =
+          V4U(expBase + uint64_t(src) * uint64_t(p.blkBytes) + colOff).v[0];
+      cur = src;
+    }
+  }
+}

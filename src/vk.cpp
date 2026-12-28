@@ -1,5 +1,7 @@
 #include "vk.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -26,7 +28,63 @@ bool has_ext(const std::vector<VkExtensionProperties> &all, const char *name) {
 }
 } // namespace
 
-Gpu::Gpu(bool verbose) {
+uint32_t select_device(const std::vector<VkPhysicalDeviceProperties> &properties,
+                       const std::string &device) {
+  if (properties.empty())
+    throw Error("no Vulkan device");
+  const uint32_t n = uint32_t(properties.size());
+  if (device.empty()) {
+    for (uint32_t i = 0; i < n; ++i) {
+      const auto type = properties[i].deviceType;
+      if (type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
+          type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+        return i;
+    }
+    return 0;
+  }
+
+  const bool byIndex = std::all_of(device.begin(), device.end(), [](char c) {
+    return std::isdigit(static_cast<unsigned char>(c)) != 0;
+  });
+  if (byIndex) {
+    const unsigned long index = std::strtoul(device.c_str(), nullptr, 10);
+    if (index >= n)
+      throw Error("Vulkan device index " + device + " out of range (found " + std::to_string(n) + ")");
+    return uint32_t(index);
+  }
+
+  auto lower = [](const std::string &s) {
+    std::string out = s;
+    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
+      return static_cast<char>(std::tolower(c));
+    });
+    return out;
+  };
+  const std::string wanted = lower(device);
+  std::vector<uint32_t> exact, partial;
+  for (uint32_t i = 0; i < n; ++i) {
+    const std::string name = lower(properties[i].deviceName);
+    if (name == wanted)
+      exact.push_back(i);
+    if (name.find(wanted) != std::string::npos)
+      partial.push_back(i);
+  }
+  const std::vector<uint32_t> &matches = exact.empty() ? partial : exact;
+  if (matches.size() == 1)
+    return matches[0];
+
+  std::string available;
+  for (uint32_t i = 0; i < n; ++i) {
+    if (!available.empty())
+      available += ", ";
+    available += std::to_string(i) + ":" + properties[i].deviceName;
+  }
+  if (matches.empty())
+    throw Error("Vulkan device '" + device + "' not found. Available devices: " + available);
+  throw Error("Vulkan device '" + device + "' is ambiguous. Use a zero-based index. Available devices: " + available);
+}
+
+Gpu::Gpu(bool verbose, const std::string &device) {
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
   app.pApplicationName = "shifter-780m";
   app.apiVersion = VK_API_VERSION_1_3;
@@ -40,22 +98,21 @@ Gpu::Gpu(bool verbose) {
     throw Error("no Vulkan device");
   std::vector<VkPhysicalDevice> devs(n);
   vkEnumeratePhysicalDevices(instance_, &n, devs.data());
-  phys_ = devs[0];
-  for (auto d : devs) {
-    VkPhysicalDeviceProperties p;
-    vkGetPhysicalDeviceProperties(d, &p);
-    if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
-        p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
-      phys_ = d;
-      break;
-    }
-  }
+  std::vector<VkPhysicalDeviceProperties> properties(n);
+  for (uint32_t i = 0; i < n; ++i)
+    vkGetPhysicalDeviceProperties(devs[i], &properties[i]);
+
+  phys_ = devs[select_device(properties, device)];
 
   VkPhysicalDeviceShaderIntegerDotProductProperties dotp{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES};
-  VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &dotp};
+  VkPhysicalDeviceMaintenance3Properties m3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES, &dotp};
+  VkPhysicalDeviceMaintenance4Properties m4{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES, &m3};
+  VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &m4};
   vkGetPhysicalDeviceProperties2(phys_, &props);
   info_.name = props.properties.deviceName;
+  info_.maxBufferSize = m4.maxBufferSize;
+  info_.maxMemoryAllocationSize = m3.maxMemoryAllocationSize;
   info_.maxPush = props.properties.limits.maxPushConstantsSize;
   info_.integerDot4x8Accelerated = dotp.integerDotProduct4x8BitPackedSignedAccelerated;
   tsPeriod_ = props.properties.limits.timestampPeriod;
@@ -515,8 +572,44 @@ void Gpu::bind_sparse_slices(Buffer &b, uint32_t nSlices, uint64_t sliceStride,
     vkCmdFillBuffer(cmd_, b.buffer, uint64_t(s) * sliceStride + oldOff, perSlice, 0);
   submit_wait();
   b.sparseSlabs.push_back(slab);
+  b.sparseRanges.emplace_back(oldOff, newOff);
   b.sparseCommitted += slabBytes;
   allocated_ += slabBytes;
+}
+
+uint64_t Gpu::unbind_sparse_tail(Buffer &b, uint32_t nSlices, uint64_t sliceStride, uint64_t keepOff) {
+  if (!b.sparse)
+    return 0;
+  while (!b.sparseRanges.empty() && b.sparseRanges.back().first >= keepOff) {
+    const auto [oldOff, newOff] = b.sparseRanges.back();
+    const uint64_t perSlice = newOff - oldOff;
+    std::vector<VkSparseMemoryBind> binds(nSlices);
+    for (uint32_t s = 0; s < nSlices; ++s) {
+      binds[s].resourceOffset = uint64_t(s) * sliceStride + oldOff;
+      binds[s].size = perSlice;
+      binds[s].memory = VK_NULL_HANDLE;  // unbind: the range becomes non-resident
+      binds[s].memoryOffset = 0;
+      binds[s].flags = 0;
+    }
+    VkSparseBufferMemoryBindInfo bbi{};
+    bbi.buffer = b.buffer;
+    bbi.bindCount = nSlices;
+    bbi.pBinds = binds.data();
+    VkBindSparseInfo bsi{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
+    bsi.bufferBindCount = 1;
+    bsi.pBufferBinds = &bbi;
+    check(vkQueueWaitIdle(queue_), "vkQueueWaitIdle");  // no work may still use the pages
+    check(vkResetFences(device_, 1, &fence_), "vkResetFences");
+    check(vkQueueBindSparse(queue_, 1, &bsi, fence_), "vkQueueBindSparse");
+    check(vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    vkFreeMemory(device_, b.sparseSlabs.back(), nullptr);
+    const uint64_t slabBytes = uint64_t(nSlices) * perSlice;
+    b.sparseCommitted -= slabBytes;
+    allocated_ -= slabBytes;
+    b.sparseSlabs.pop_back();
+    b.sparseRanges.pop_back();
+  }
+  return b.sparseRanges.empty() ? 0 : b.sparseRanges.back().second;
 }
 
 void Gpu::free(Buffer &b) {

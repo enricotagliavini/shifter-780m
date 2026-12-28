@@ -12,6 +12,7 @@ layout(constant_id = 1) const uint SWIGLU = 0; // 0 = linear, 1 = SwiGLU, 2 = Si
 layout(constant_id = 2) const uint IN_FP16 = 0;
 layout(constant_id = 3) const uint HAD_BLOCK = 512;
 layout(constant_id = 4) const uint C_BLOCKS = 1;
+layout(constant_id = 5) const uint SWIGLU_PERM = 0; // 1 = 16-row interleaved gate/up
 
 layout(push_constant, scalar) uniform P {
   uint64_t x, signs, scaleIn, sel, scaleMap, tok, out_;
@@ -41,8 +42,15 @@ void main() {
       V2U X2 = V2U(p.x + uint64_t(src) * p.xStride * 2);
       [[unroll]] for (uint c = 0; c < C; ++c) {
         uint qidx = sg * (32u * C) + c * 32u + lane;
-        uvec2 gp = X2.v[qidx];
-        uvec2 up = X2.v[qidx + k4];
+        uvec2 gp, up;
+        if (SWIGLU_PERM != 0u) {
+          uint blk = qidx >> 2, off = qidx & 3u;
+          gp = X2.v[blk * 8u + off];
+          up = X2.v[blk * 8u + 4u + off];
+        } else {
+          gp = X2.v[qidx];
+          up = X2.v[qidx + k4];
+        }
         vec4 g = vec4(unpackHalf2x16(gp.x), unpackHalf2x16(gp.y));
         vec4 u = vec4(unpackHalf2x16(up.x), unpackHalf2x16(up.y));
         if (SWIGLU == 2u) {
@@ -55,8 +63,15 @@ void main() {
       F4 X4 = F4(p.x + uint64_t(src) * p.xStride * 4);
       [[unroll]] for (uint c = 0; c < C; ++c) {
         uint qidx = sg * (32u * C) + c * 32u + lane;
-        vec4 g = X4.v[qidx];
-        vec4 u = X4.v[qidx + k4];
+        vec4 g, u;
+        if (SWIGLU_PERM != 0u) {
+          uint blk = qidx >> 2, off = qidx & 3u;
+          g = X4.v[blk * 8u + off];
+          u = X4.v[blk * 8u + 4u + off];
+        } else {
+          g = X4.v[qidx];
+          u = X4.v[qidx + k4];
+        }
         if (SWIGLU == 2u) {
           v[c] = (p.beta * tanh(g / p.beta) / (vec4(1.0) + exp(-g))) * (p.lb * tanh(u / p.lb));
         } else {

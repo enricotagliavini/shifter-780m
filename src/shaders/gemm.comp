@@ -19,6 +19,7 @@ layout(constant_id = 0) const uint CODEC = 8;
 layout(constant_id = 1) const uint RPS = 32; // weight rows per subgroup (16 or 32)
 layout(constant_id = 2) const uint OUT_FP16 = 0;
 layout(constant_id = 3) const uint A8_REC_STRIDE = 4608;
+layout(constant_id = 4) const uint FUSE_SWIGLU = 0;
 const uint NB = RPS / 16;
 
 layout(push_constant, scalar) uniform P {
@@ -459,7 +460,17 @@ void main() {
         float vA = (tOk && okA) ? (float(cA) * sc + spA) * soA : 0.0;
         float vB = (tOk && okB) ? (float(cB) * sc + spB) * soB : 0.0;
         uint outRow = p.cnt != 0 ? rec : t0 + t;
-        if (OUT_FP16 == 0u) {
+        if (FUSE_SWIGLU != 0u) {
+          float o = (tOk && okA && okB) ? (vA / (1.0 + exp(-vA))) * vB : 0.0;
+          uint outCol = (n0 >> 1) + sg * 16u + col;
+          if (OUT_FP16 == 0u) {
+            if (tOk && okA && okB) F32(p.y + (uint64_t(outRow) * p.ldy + p.yCol + outCol) * 4u).v[0] = o;
+          } else {
+            float c0 = clamp(o, -65504.0, 65504.0), c1 = subgroupShuffleXor(c0, 1u);
+            if ((lane & 1u) == 0u && tOk && okA && okB)
+              U32(p.y + (uint64_t(outRow) * p.ldy + p.yCol + outCol) * 2u).v[0] = packHalf2x16(vec2(c0, c1));
+          }
+        } else if (OUT_FP16 == 0u) {
           if (tOk && okA) F32(p.y + (uint64_t(outRow) * p.ldy + p.yCol + n0 + nA) * 4u).v[0] = vA;
           if (tOk && okB) F32(p.y + (uint64_t(outRow) * p.ldy + p.yCol + n0 + nB) * 4u).v[0] = vB;
         } else {

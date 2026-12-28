@@ -113,7 +113,7 @@ struct MappedFile {
 
 struct VitGemmPush {
   uint64_t w, x, y, bias, residual;
-  uint32_t K, rows, T;
+  uint32_t K, rows, T, geluD;
 };
 
 struct VitLnPush {
@@ -144,11 +144,13 @@ struct VitGeluPush {
 VisionModel::VisionModel(vk::Gpu &gpu, const std::filesystem::path &mmprojPath,
                          const std::filesystem::path &spvDir, bool verbose)
     : gpu_(gpu), verbose_(verbose) {
-  auto mk = [&](const char *name, uint32_t pushBytes) {
-    return gpu_.pipeline(spvDir / (std::string(name) + ".spv"), pushBytes);
+  auto mk = [&](const char *name, uint32_t pushBytes, std::vector<uint32_t> spec = {}) {
+    return gpu_.pipeline(spvDir / (std::string(name) + ".spv"), pushBytes, std::move(spec));
   };
   const bool hasCoop = gpu_.info().cooperativeMatrix;
   pipe_["gemm"] = mk(hasCoop ? "vit_gemm_f16" : "vit_gemm_f16_rdna2", sizeof(VitGemmPush));
+  if (hasCoop)
+    pipe_["gemm_gelu"] = mk("vit_gemm_f16", sizeof(VitGemmPush), {1u});
   pipe_["ln"] = mk("vit_layernorm", sizeof(VitLnPush));
   pipe_["qkv_rope"] = mk("vit_qkv_rope", sizeof(VitQkvRopePush));
   pipe_["attn"] = mk(hasCoop ? "vit_attn" : "vit_attn_rdna2", sizeof(VitAttnPush));
@@ -549,11 +551,11 @@ void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t hei
   const bool hasCoop = gpu_.info().cooperativeMatrix;
   const uint32_t gemmTm = hasCoop ? 128u : 64u;
   auto gemm = [&](const std::string &wname, uint64_t x, uint64_t y, uint32_t T,
-                  const std::string &bname, uint64_t residual) {
+                  const std::string &bname, uint64_t residual, bool fuseGelu = false, uint32_t geluD = 0u) {
     const Weight &wt = w_.at(wname);
     uint64_t bAddr = bname.empty() ? 0ull : w_.at(bname).addr;
-    VitGemmPush p{wt.addr, x, y, bAddr, residual, wt.cols, wt.rows, T};
-    gpu_.dispatch(pipe_["gemm"], p, (wt.rows + 127u) / 128u, (T + gemmTm - 1u) / gemmTm);
+    VitGemmPush p{wt.addr, x, y, bAddr, residual, wt.cols, wt.rows, T, geluD};
+    gpu_.dispatch(pipe_[fuseGelu ? "gemm_gelu" : "gemm"], p, (wt.rows + 127u) / 128u, (T + gemmTm - 1u) / gemmTm);
   };
 
   gpu_.begin();
@@ -597,12 +599,16 @@ void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t hei
     gpu_.dispatch(pipe_["ln"], ln2, nPatches);
     gpu_.barrier();
 
-    gemm(pfx + "ffn_up.weight", R("cur"), R("ffn"), nPatches, pfx + "ffn_up.bias", 0ull);
-    gpu_.barrier();
-
-    VitGeluPush gl{R("ffn"), ff_, ffPad_, nPatches};
-    gpu_.dispatch(pipe_["gelu"], gl, (ffPad_ + 255u) / 256u, nPatches);
-    gpu_.barrier();
+    if (hasCoop) {
+      gemm(pfx + "ffn_up.weight", R("cur"), R("ffn"), nPatches, pfx + "ffn_up.bias", 0ull, true, ff_);
+      gpu_.barrier();
+    } else {
+      gemm(pfx + "ffn_up.weight", R("cur"), R("ffn"), nPatches, pfx + "ffn_up.bias", 0ull);
+      gpu_.barrier();
+      VitGeluPush gl{R("ffn"), ff_, ffPad_, nPatches};
+      gpu_.dispatch(pipe_["gelu"], gl, (ffPad_ + 255u) / 256u, nPatches);
+      gpu_.barrier();
+    }
 
     gemm(pfx + "ffn_down.weight", R("ffn"), R("x"), nPatches, pfx + "ffn_down.bias", R("x"));
     gpu_.barrier();

@@ -3,39 +3,69 @@
 //   y[t][r] = (scale_t * sum_k W[r,k]*code_t[k] + sum_outliers W[r,c]*v_{t,c}) * scaleOut[r]
 // One row per 32-lane subgroup, four rows per workgroup. Reads each weight
 // word ONCE from memory and reuses it across all BT tokens in registers.
+// Up to 4 independent weight loads in flight per lane (rows with large K and few rows,
+// e.g. the 8192->260 HC down projections, are latency-bound with one load per iteration).
+// Integer accumulation is exact, so the result is bit-identical to the 1-load loop.
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint BT = 4;
+// SPLIT = 4: one row per workgroup, its four subgroups take a quarter of K each and the INT32 partial sums
+// are added in shared memory (exact) -> 4x the workgroups for projections with few rows and large K.
+layout(constant_id = 1) const uint SPLIT = 1;
+shared int red[4][8];
 
 layout(push_constant, scalar) uniform P {
   uint64_t w, a8, scaleOut, out_;
   uint K, rows, a8Stride, outStride;
 } p;
 
+int dot16(uvec4 w, uvec4 x) {
+  return dotPacked4x8EXT(int(w.x), int(x.x)) + dotPacked4x8EXT(int(w.y), int(x.y)) +
+         dotPacked4x8EXT(int(w.z), int(x.z)) + dotPacked4x8EXT(int(w.w), int(x.w));
+}
+
 void main() {
   uint lane = gl_SubgroupInvocationID;
-  uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+  uint row = SPLIT == 4u ? gl_WorkGroupID.x : gl_WorkGroupID.x * 4u + gl_SubgroupID;
   if (row >= p.rows) return;
   uint words = p.K / 16u;
+  uint i0 = 0u, i1 = words;
+  if (SPLIT == 4u) { i0 = gl_SubgroupID * (words / 4u); i1 = gl_SubgroupID == 3u ? words : i0 + words / 4u; }
   uint64_t wRow = p.w + uint64_t(row) * p.K;
   V4 W = V4(wRow);
 
   int acc[BT];
   [[unroll]] for (uint t = 0; t < BT; ++t) acc[t] = 0;
 
-  for (uint i = lane; i < words; i += 32u) {
+  uint i = i0 + lane;
+  for (; i + 3u * 32u < i1; i += 4u * 32u) {
+    uvec4 w0 = W.v[i], w1 = W.v[i + 32u], w2 = W.v[i + 64u], w3 = W.v[i + 96u];
+    [[unroll]] for (uint t = 0; t < BT; ++t) {
+      V4 X = V4(p.a8 + uint64_t(t) * p.a8Stride + A8_CODES);
+      uvec4 x0 = X.v[i], x1 = X.v[i + 32u], x2 = X.v[i + 64u], x3 = X.v[i + 96u];
+      acc[t] += (dot16(w0, x0) + dot16(w1, x1)) + (dot16(w2, x2) + dot16(w3, x3));
+    }
+  }
+  for (; i < i1; i += 32u) {
     uvec4 w = W.v[i];
     [[unroll]] for (uint t = 0; t < BT; ++t) {
       uvec4 x = V4(p.a8 + uint64_t(t) * p.a8Stride + A8_CODES).v[i];
-      acc[t] += dotPacked4x8EXT(int(w.x), int(x.x)) + dotPacked4x8EXT(int(w.y), int(x.y)) +
-                dotPacked4x8EXT(int(w.z), int(x.z)) + dotPacked4x8EXT(int(w.w), int(x.w));
+      acc[t] += dot16(w, x);
     }
   }
 
+  if (SPLIT == 4u) {
+    [[unroll]] for (uint t = 0; t < BT; ++t) {
+      int a = subgroupAdd(acc[t]);
+      if (lane == 0u) red[gl_SubgroupID][t] = a;
+    }
+    barrier();
+    if (gl_SubgroupID != 0u) return;
+  }
   float so = bf16_at(p.scaleOut, row);
   [[unroll]] for (uint t = 0; t < BT; ++t) {
-    int a = subgroupAdd(acc[t]);
+    int a = SPLIT == 4u ? ((red[0][t] + red[1][t]) + (red[2][t] + red[3][t])) : subgroupAdd(acc[t]);
     uint64_t a8 = p.a8 + uint64_t(t) * p.a8Stride;
     uint n = U32(a8).v[1];
     float sparse = 0.0;

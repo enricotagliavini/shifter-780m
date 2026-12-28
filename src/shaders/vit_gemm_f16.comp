@@ -9,10 +9,11 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint FUSE_GELU = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t w, x, y, bias, residual;
-  uint K, rows, T;
+  uint K, rows, T, geluD;
 } p;
 
 const uint TN = 128, TM = 128, KS = 32, KP2 = 9; // 9 uvec2 = 36 halfs = 72 B LDS stride (0-way conflict)
@@ -116,11 +117,27 @@ void main() {
         if (okA) {
           uint64_t offA = (rowOff + n0 + nA) * 4ul;
           if (hasRes) vA += F32(p.residual + offA).v[0];
+          if (FUSE_GELU != 0u) {
+            if (n0 + nA >= p.geluD) {
+              vA = 0.0;
+            } else {
+              float u = clamp(0.7978845608028654 * (vA + 0.044715 * vA * vA * vA), -15.0, 15.0);
+              vA = 0.5 * vA * (1.0 + tanh(u));
+            }
+          }
           F32(p.y + offA).v[0] = vA;
         }
         if (okB) {
           uint64_t offB = (rowOff + n0 + nB) * 4ul;
           if (hasRes) vB += F32(p.residual + offB).v[0];
+          if (FUSE_GELU != 0u) {
+            if (n0 + nB >= p.geluD) {
+              vB = 0.0;
+            } else {
+              float u = clamp(0.7978845608028654 * (vB + 0.044715 * vB * vB * vB), -15.0, 15.0);
+              vB = 0.5 * vB * (1.0 + tanh(u));
+            }
+          }
           F32(p.y + offB).v[0] = vB;
         }
       }

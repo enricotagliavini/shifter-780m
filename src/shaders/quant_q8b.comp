@@ -1,0 +1,52 @@
+#version 460
+// Block-wise INT8 activation records for the GGUF expert kernels ("Q8B", like llama.cpp q8_1 without the
+// sum): one FP32 scale per 32 values in the record header (word ib), INT8 codes at A8_CODES.
+// One workgroup per record; each invocation owns one 32-value block. SWIGLU = 1 reads [gate | up] rows
+// of 2K floats and quantizes silu(gate) * up.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint SWIGLU = 0;
+layout(constant_id = 1) const uint IN_FP16 = 0; // prefill activations are FP16
+
+layout(push_constant, scalar) uniform P {
+  uint64_t x, out_;
+  uint K, xStride, outStride;
+} p;
+
+void main() {
+  uint rec = gl_WorkGroupID.x, b = gl_LocalInvocationID.x;
+  if (b >= p.K / 32u) return;
+  const uint64_t xa = p.x + uint64_t(rec) * p.xStride * (IN_FP16 != 0u ? 2u : 4u);
+  F4 X = F4(xa);
+  F16 XH = F16(xa);
+  vec4 v[8];
+  float amax = 0;
+  [[unroll]] for (uint i = 0; i < 8u; ++i) {
+    vec4 a, u;
+    if (IN_FP16 != 0u) {
+      uint e = b * 32u + i * 4u;
+      a = vec4(XH.v[e], XH.v[e + 1u], XH.v[e + 2u], XH.v[e + 3u]);
+      if (SWIGLU != 0u) u = vec4(XH.v[p.K + e], XH.v[p.K + e + 1u], XH.v[p.K + e + 2u], XH.v[p.K + e + 3u]);
+    } else {
+      a = X.v[b * 8u + i];
+      if (SWIGLU != 0u) u = X.v[p.K / 4u + b * 8u + i];
+    }
+    if (SWIGLU != 0u) {
+      a = a / (vec4(1.0) + exp(-a)) * u;
+    }
+    v[i] = a;
+    amax = max(amax, max(max(abs(a.x), abs(a.y)), max(abs(a.z), abs(a.w))));
+  }
+  float d = amax / 127.0, id = amax > 0 ? 127.0 / amax : 0.0;
+  uint64_t o = p.out_ + uint64_t(rec) * p.outStride;
+  F32(o).v[b] = d;
+  V4 C = V4(o + A8_CODES);
+  uint w[8];
+  [[unroll]] for (uint i = 0; i < 8u; ++i) {
+    uvec4 q = uvec4(clamp(ivec4(round(v[i] * id)), ivec4(-127), ivec4(127))) & 0xFFu;
+    w[i] = q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
+  }
+  C.v[b * 2u] = uvec4(w[0], w[1], w[2], w[3]);
+  C.v[b * 2u + 1u] = uvec4(w[4], w[5], w[6], w[7]);
+}

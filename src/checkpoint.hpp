@@ -18,7 +18,8 @@ struct Error : std::runtime_error {
 
 // SHI4P: shi4-g8-planar-v1, P = clamp(16q + r): codes [N][K/2] in `core`,
 // group corrections [N][K/16] in `corrections`.
-enum class Codec { BF16, F32, I8, SQ4, SQ5, SQ6, SHI4P, EXL3, Resource };
+// GGML: a llama.cpp GGUF quant type kept in the file's own block layout (ggmlType = ggml_type id).
+enum class Codec { BF16, F32, I8, SQ4, SQ5, SQ6, SHI4P, EXL3, GGML, Resource };
 int codec_bits(Codec c); // 4/5/6 for SQ, 8 for I8, 0 otherwise
 std::size_t row_bytes(Codec c, uint64_t k);
 
@@ -41,6 +42,8 @@ struct Weight {
   std::string corrections;                          // SHI4P group corrections
   std::string suh, svh;                             // EXL3 input/output FP16 sign-scales
   uint32_t exl3Bits = 0;                            // EXL3 bits per weight (3, 4, 5, ...)
+  uint32_t ggmlType = 0;                            // Codec::GGML: ggml_type (18 IQ3_XXS, 21 IQ3_S, 22 IQ2_S)
+  uint32_t ggmlRowBytes = 0;                        // Codec::GGML: bytes per row
   std::vector<Segment> segments;
   bool rotated = false; // signs -> normalized Hadamard -> input scale
   uint32_t hadamardBlock = 0;
@@ -77,6 +80,9 @@ struct Config {
   std::vector<int64_t> pleHeadVocabSizes;
 };
 
+// True for a llama.cpp GGUF (general.architecture set, not a Shifter model-map GGUF).
+bool is_llama_gguf(const std::filesystem::path &path);
+
 class Checkpoint {
 public:
   explicit Checkpoint(const std::filesystem::path &path);
@@ -87,6 +93,15 @@ public:
   const Config &config() const { return config_; }
   bool is_exl3() const { return isExl3_; }
   bool has_mtp() const { return hasMtp_; }
+  // Load (or replace) MTP weights from a standalone EXL3 safetensors file
+  // (e.g. mtp4.safetensors) after construction; must run before Model init.
+  void load_mtp_file(const std::filesystem::path &path);
+  // Replace the routed experts of the trunk layers with the ones of a llama.cpp GGUF (first shard path;
+  // -0000N-of-0000M siblings are opened too). EXL3 checkpoints only; must run before Model init.
+  void load_gguf_experts(const std::filesystem::path &path);
+  // Whole model from a llama.cpp GGUF (qwen4exp), no EXL3 directory.
+  void load_llama_gguf(const std::filesystem::path &first);
+  bool gguf_only() const { return ggufOnly_; }
   const std::vector<uint32_t> &mtp_proposal() const { return mtpProposal_; }
   Bytes tensor(const std::string &name) const; // by model-map storage name
   bool has_tensor(const std::string &name) const {
@@ -102,6 +117,9 @@ public:
   void release_exl3_page_cache() const;
   // Free host copies of CPU-decoded tensors already uploaded to the GPU (keeps `keep`).
   void release_owned(const std::vector<std::string> &names, const void *keep);
+  // MTP draft shortlist rows (unrotated SQ4) of an EXL3 or GGML output head.
+  void decode_head_shortlist(const std::vector<uint32_t> &ids, std::vector<uint8_t> &outSq4,
+                             std::vector<uint16_t> &outScaleBf16) const;
   void decode_exl3_head_shortlist(const std::vector<uint32_t> &ids, std::vector<uint8_t> &outSq4,
                                   std::vector<uint16_t> &outScaleBf16) const;
   const Weight &weight(const std::string &name) const;
@@ -118,6 +136,7 @@ private:
   void parse_header();
   void parse_map(const std::string &json);
   void load_exl3_dir(const std::filesystem::path &dir);
+  void load_mtp_into(const void *stStore); // sq::StStore (defined in exl3_loader.cpp)
 
   struct MappedFile {
     int fd = -1;
@@ -131,10 +150,18 @@ private:
   std::vector<std::vector<uint8_t>> owned_;
   // EXL3 on-the-fly token embedding table (mmap'd, zero extra RAM)
   const uint16_t *exl3EmbedTrellis_ = nullptr;
+  const uint16_t *exl3EmbedBf16_ = nullptr;
   uint32_t exl3EmbedRowWords_ = 0;
   uint32_t exl3EmbedGroups_ = 0;
   uint32_t exl3EmbedK_ = 0;
   std::vector<float> exl3EmbedSigns_;
+  // GGUF token embedding (ENGINE_GGUF_ALL): rows dequantized on the fly from the mapped file.
+  void gguf_config(uint32_t vocab);
+  bool ggufOnly_ = false;
+  std::map<std::string, std::vector<double>> ggufKv_;
+  std::map<std::string, std::string> ggufKvStr_;
+  const uint8_t *ggufEmbed_ = nullptr;
+  uint32_t ggufEmbedType_ = 0;
 
   const uint8_t *base_ = nullptr;
   std::size_t size_ = 0;

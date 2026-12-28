@@ -1,0 +1,137 @@
+#version 460
+// llama.cpp GGUF experts (any type ggml_dec.glsl decodes), prefill: grouped FP16 WMMA GEMM.
+// Workgroup = 128 weight rows x 64 records of one expert tile (group.comp tiles, TM = 64). Per K step of 64,
+// each invocation decodes one 32-weight sub-block to FP16 (a * q - m, see ggml_dec.glsl) into
+// shared memory, the FP16 activations are staged next to it (SWIGLU = 1: silu(gate) * up from [gate | up]
+// rows), and 8 subgroups run 16x16x16 FP16 x FP16 -> FP32 cooperative-matrix MACs (32 rows x 32 records
+// each). Input row of grouped record r: tok ? tok[r] : r. Output FP16 at y[r * yStride + yColOff + row].
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint TYPE = 22; // ggml type id
+layout(constant_id = 1) const uint SWIGLU = 0;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t w, x, y, tiles, cnt, off, tok;
+  uint K, rowsPerExpert, rowBytes, xStride, yStride, yColOff;
+} p;
+
+const uint TN = 128u, TM = 64u, KS = 64u, KP = 36u; // KP: uints per staged row (64 halfs + pad)
+shared uint Wsh[TN * KP];
+shared uint Ash[TM * KP];
+
+#include "ggml_dec.glsl"
+
+void main() {
+  const uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID;
+  grid_load(tid, 256u);
+
+  uint meta = U32(p.tiles).v[gl_WorkGroupID.y];
+  uint expert = meta >> 16, t0 = (meta & 0xFFFFu) * TM;
+  uint cnt = U32(p.cnt).v[expert];
+  if (t0 >= cnt) return;
+  uint nt = min(TM, cnt - t0);
+  uint first = U32(p.off).v[expert] + t0;
+  uint n0 = gl_WorkGroupID.x * TN;
+
+  // decode slot: row tid>>1, sub-block (tid&1) of the K step
+  uint dRow = tid >> 1, dSub = tid & 1u;
+  uint64_t wRow = p.w + (uint64_t(expert) * p.rowsPerExpert + n0 + dRow) * p.rowBytes;
+  // activation slots: 2 x (record, 8-half chunk)
+  uint64_t xa[2];
+  bool xok[2];
+  [[unroll]] for (uint i = 0; i < 2u; ++i) {
+    uint idx = tid + 256u * i, m = idx >> 3, q = idx & 7u;
+    uint g = first + min(m, nt - 1u);
+    uint src = p.tok != 0 ? U32(p.tok).v[g] : g;
+    xa[i] = p.x + (uint64_t(src) * p.xStride + q * 8u) * 2u;
+    xok[i] = m < nt;
+  }
+
+  uint sgN = sg & 3u, sgM = sg >> 2;
+  bool mAct0 = sgM * 32u < nt, mAct1 = sgM * 32u + 16u < nt;
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2][2];
+  [[unroll]] for (uint a = 0; a < 2u; ++a)
+    [[unroll]] for (uint b = 0; b < 2u; ++b) acc[a][b] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+  uvec4 xv[2], xu[2];
+  [[unroll]] for (uint i = 0; i < 2u; ++i) {
+    xv[i] = xok[i] ? V4(xa[i]).v[0] : uvec4(0u);
+    xu[i] = (SWIGLU != 0u && xok[i]) ? V4(xa[i] + uint64_t(p.K) * 2u).v[0] : uvec4(0u);
+  }
+  for (uint k0 = 0; k0 < p.K; k0 += KS) {
+    barrier();
+    {
+      uint ib = (k0 >> 5) + dSub;
+      uint wq[8];
+      float a0, a1, m0, m1;
+      dec32(wRow + uint64_t(ib / SPB) * BLK, ib % SPB, wq, a0, a1, m0, m1);
+      uint base = dRow * KP + dSub * 16u;
+      [[unroll]] for (uint i = 0; i < 8u; ++i) {
+        float f = i < 4u ? a0 : a1, m = i < 4u ? m0 : m1;
+        vec4 v = vec4(float(int(wq[i] << 24) >> 24), float(int(wq[i] << 16) >> 24),
+                      float(int(wq[i] << 8) >> 24), float(int(wq[i]) >> 24)) * f - vec4(m);
+        Wsh[base + 2u * i] = packHalf2x16(v.xy);
+        Wsh[base + 2u * i + 1u] = packHalf2x16(v.zw);
+      }
+    }
+    [[unroll]] for (uint i = 0; i < 2u; ++i) {
+      uint idx = tid + 256u * i, m = idx >> 3, q = idx & 7u;
+      uvec4 v = xv[i];
+      if (xok[i]) {
+        if (SWIGLU != 0u) {
+          uvec4 u = xu[i];
+          [[unroll]] for (uint c = 0; c < 4u; ++c) {
+            vec2 g2 = unpackHalf2x16(v[c]), u2 = unpackHalf2x16(u[c]);
+            v[c] = packHalf2x16(g2 / (vec2(1.0) + exp(-g2)) * u2);
+          }
+        }
+      }
+      uint d = m * KP + q * 4u;
+      Ash[d] = v.x; Ash[d + 1u] = v.y; Ash[d + 2u] = v.z; Ash[d + 3u] = v.w;
+    }
+    barrier();
+    if (k0 + KS < p.K) { // next K step's activations, in flight during the MACs
+      [[unroll]] for (uint i = 0; i < 2u; ++i) {
+        xv[i] = xok[i] ? V4(xa[i] + uint64_t(k0 + KS) * 2u).v[0] : uvec4(0u);
+        xu[i] = (SWIGLU != 0u && xok[i]) ? V4(xa[i] + uint64_t(k0 + KS + p.K) * 2u).v[0] : uvec4(0u);
+      }
+    }
+    if (mAct0) {
+      [[unroll]] for (uint kk = 0; kk < KS / 16u; ++kk) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+        coopMatLoad(b0, Wsh, (sgN * 32u) * KP + kk * 8u, KP, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b1, Wsh, (sgN * 32u + 16u) * KP + kk * 8u, KP, gl_CooperativeMatrixLayoutColumnMajor);
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
+        coopMatLoad(a0, Ash, (sgM * 32u) * KP + kk * 8u, KP, gl_CooperativeMatrixLayoutRowMajor);
+        acc[0][0] = coopMatMulAdd(a0, b0, acc[0][0]);
+        acc[0][1] = coopMatMulAdd(a0, b1, acc[0][1]);
+        if (mAct1) {
+          coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
+          coopMatLoad(a1, Ash, (sgM * 32u + 16u) * KP + kk * 8u, KP, gl_CooperativeMatrixLayoutRowMajor);
+          acc[1][0] = coopMatMulAdd(a1, b0, acc[1][0]);
+          acc[1][1] = coopMatMulAdd(a1, b1, acc[1][1]);
+        }
+      }
+    }
+  }
+
+  // FP16 results [record][row] through shared memory (64 x 128 halfs = 64 uints per record), then out.
+  barrier();
+  [[unroll]] for (uint a = 0; a < 2u; ++a)
+    [[unroll]] for (uint b = 0; b < 2u; ++b) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> h = coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc[a][b]);
+      coopMatStore(h, Wsh, (sgM * 32u + a * 16u) * 64u + (sgN * 32u + b * 16u) / 2u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+  barrier();
+  [[unroll]] for (uint i = 0; i < 4u; ++i) {
+    uint idx = tid + 256u * i, m = idx >> 4, q = idx & 15u;
+    if (m < nt) {
+      uint s = m * 64u + q * 4u;
+      uint64_t o = p.y + (uint64_t(first + m) * p.yStride + p.yColOff + n0 + q * 8u) * 2u;
+      V4(o).v[0] = uvec4(Wsh[s], Wsh[s + 1u], Wsh[s + 2u], Wsh[s + 3u]);
+    }
+  }
+}

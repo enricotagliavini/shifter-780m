@@ -1,0 +1,66 @@
+#version 460
+// llama.cpp GGUF experts (any type ggml_dec.glsl decodes) against Q8B activation records, decode path.
+// Blocks are read in the file's own layout. Each lane takes 32-weight sub-blocks, decodes them to INT8
+// words with per-half scales/offsets and dots them with the INT8 codes; Q8B records carry an FP32 scale per
+// 32 values in the header (quant_q8b.comp) and the codes at A8_CODES. For types with an offset (K-quants,
+// Q4_0/Q4_1/Q5_x) the per-half code sums are taken with one more packed dot.
+// LANES lanes per row (32, or 16 when K = 512); REP row groups per workgroup; gl_WorkGroupID.y is the batch
+// slot: expert = sel ? sel[y] : y. a8Stride = 0 shares one record.
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint LANES = 32;
+layout(constant_id = 1) const uint TYPE = 22; // ggml type id
+layout(constant_id = 2) const uint REP = 1;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t w, a8, out_, sel;
+  uint K, rowsPerExpert, rowBytes, a8Stride, outStride, outOff;
+} p;
+
+#include "ggml_dec.glsl"
+
+// One sub-block's contribution, in units of the activation block scale.
+float sub_dot(uint64_t row, uint ib, uvec4 x0, uvec4 x1) {
+  uint wq[8];
+  float a0, a1, m0, m1;
+  dec32(row + uint64_t(ib / SPB) * BLK, ib % SPB, wq, a0, a1, m0, m1);
+  int h0 = dotPacked4x8EXT(int(wq[0]), int(x0.x)) + dotPacked4x8EXT(int(wq[1]), int(x0.y)) +
+           dotPacked4x8EXT(int(wq[2]), int(x0.z)) + dotPacked4x8EXT(int(wq[3]), int(x0.w));
+  int h1 = dotPacked4x8EXT(int(wq[4]), int(x1.x)) + dotPacked4x8EXT(int(wq[5]), int(x1.y)) +
+           dotPacked4x8EXT(int(wq[6]), int(x1.z)) + dotPacked4x8EXT(int(wq[7]), int(x1.w));
+  float s = a0 * float(h0) + a1 * float(h1);
+  if (HAS_OFF) {
+    const int one = 0x01010101;
+    int c0 = dotPacked4x8EXT(one, int(x0.x)) + dotPacked4x8EXT(one, int(x0.y)) + dotPacked4x8EXT(one, int(x0.z)) +
+             dotPacked4x8EXT(one, int(x0.w));
+    int c1 = dotPacked4x8EXT(one, int(x1.x)) + dotPacked4x8EXT(one, int(x1.y)) + dotPacked4x8EXT(one, int(x1.z)) +
+             dotPacked4x8EXT(one, int(x1.w));
+    s -= m0 * float(c0) + m1 * float(c1);
+  }
+  return s;
+}
+
+void main() {
+  grid_load(gl_LocalInvocationID.x, 128u);
+  barrier();
+
+  uint lane = gl_SubgroupInvocationID;
+  uint sub = lane / LANES, l = lane % LANES;
+  for (uint rep = 0; rep < REP; ++rep) {
+    uint r = ((gl_WorkGroupID.x * REP + rep) * 4 + gl_SubgroupID) * (32 / LANES) + sub;
+    if (r >= p.rowsPerExpert) return;
+    uint slot = gl_WorkGroupID.y;
+    uint expert = p.sel != 0 ? U32(p.sel).v[slot] : slot;
+    uint64_t row = p.w + (uint64_t(expert) * p.rowsPerExpert + r) * p.rowBytes;
+    uint64_t a8 = p.a8 + uint64_t(slot) * p.a8Stride;
+    V4 X4 = V4(a8 + A8_CODES);
+    F32 XS = F32(a8);
+
+    float acc = 0;
+    for (uint ib = l; ib < p.K / 32u; ib += LANES) acc += XS.v[ib] * sub_dot(row, ib, X4.v[ib * 2u], X4.v[ib * 2u + 1u]);
+    acc = (LANES == 16u) ? subgroupClusteredAdd(acc, 16u) : subgroupAdd(acc);
+    if (l == 0) F32(p.out_ + uint64_t(slot) * p.outStride * 4).v[p.outOff + r] = acc;
+  }
+}
